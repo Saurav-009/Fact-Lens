@@ -1,0 +1,58 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+  body {
+    font-family: 'Inter', sans-serif;
+    background-color: #f7f9fc;
+    color: #181c1e;
+    margin: 0;
+  }
+}
+
+@layer utilities {
+  .material-symbols-outlined {
+    font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+    display: inline-block;
+    line-height: 1;
+    user-select: none;
+  }
+  .backdrop-glass {
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+  }
+  .text-gradient {
+    background: linear-gradient(135deg, #004d64 0%, #006684 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+  .radar-ring {
+    border: 1px solid rgba(0, 77, 100, 0.15);
+    border-radius: 50%;
+    position: absolute;
+    pointer-events: none;
+  }
+  .radar-pulse {
+    position: relative;
+  }
+  .radar-pulse::before {
+    content: '';
+    position: absolute;
+    width: 100%;
+    height: 100%;
+    border: 2px solid #004d64;
+    border-radius: 50%;
+    opacity: 0.2;
+    animation: pulse-slow 3s infinite;
+  }
+  @keyframes pulse-slow {
+    0%   { transform: scale(1);   opacity: 0.2; }
+    50%  { transform: scale(1.5); opacity: 0.05; }
+    100% { transform: scale(2);   opacity: 0; }
+  }
+}

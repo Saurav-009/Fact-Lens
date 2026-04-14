@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 900" width="800" height="900">
+  <!-- Dark background -->
+  <rect width="800" height="900" fill="#0a1628"/>
+
+  <!-- Grid dots -->
+  <defs>
+    <pattern id="grid" width="30" height="30" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.8" fill="rgba(255,255,255,0.06)"/>
+    </pattern>
+    <!-- Glow filter for the map -->
+    <filter id="glow">
+      <feGaussianBlur stdDeviation="3" result="coloredBlur"/>
+      <feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect width="800" height="900" fill="url(#grid)"/>
+
+  <!-- Radar rings -->
+  <circle cx="400" cy="440" r="180" fill="none" stroke="rgba(0,200,200,0.08)" stroke-width="1"/>
+  <circle cx="400" cy="440" r="310" fill="none" stroke="rgba(0,200,200,0.06)" stroke-width="1"/>
+  <circle cx="400" cy="440" r="440" fill="none" stroke="rgba(0,200,200,0.04)" stroke-width="1"/>
+
+  <!-- India map — accurate state-level SVG paths -->
+  <!-- Jammu & Kashmir + Ladakh -->
+  <path d="M235,52 L255,42 L280,38 L310,35 L335,40 L355,52 L370,65 L380,80 L385,98 L382,115 L370,110 L355,105 L340,115 L325,108 L310,112 L295,108 L278,115 L262,110 L248,118 L235,112 L225,100 L220,85 L228,70 Z"
+    fill="rgba(0,210,210,0.15)" stroke="#22d3ee" stroke-width="1.4" filter="url(#glow)"/>
+
+  <!-- Himachal Pradesh -->
+  <path d="M285,115 L305,108 L325,110 L340,116 L348,130 L342,145 L328,150 L312,148 L298,142 L285,132 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Punjab + Haryana -->
+  <path d="M248,118 L278,115 L295,108 L310,112 L310,130 L305,148 L295,158 L278,162 L262,158 L248,148 L240,132 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Delhi (small) -->
+  <rect x="299" y="158" width="16" height="16" rx="2"
+    fill="rgba(0,210,210,0.20)" stroke="#22d3ee" stroke-width="1.5"/>
+
+  <!-- Rajasthan — large western state -->
+  <path d="M175,145 L210,135 L248,148 L262,158 L278,162 L295,158 L305,175 L308,200 L302,225 L290,248 L270,260 L248,270 L225,278 L205,272 L188,260 L175,242 L162,218 L158,192 L165,168 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Uttar Pradesh -->
+  <path d="M305,148 L328,150 L342,145 L360,148 L385,155 L405,162 L418,178 L415,198 L405,215 L390,225 L370,232 L348,235 L330,228 L315,218 L308,200 L305,175 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Bihar -->
+  <path d="M390,178 L415,172 L440,170 L460,178 L470,195 L465,212 L450,222 L430,228 L415,225 L405,215 L390,205 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Jharkhand -->
+  <path d="M415,225 L440,228 L460,240 L468,258 L460,272 L445,280 L428,278 L412,268 L405,252 L405,235 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- West Bengal -->
+  <path d="M460,178 L488,172 L508,180 L518,200 L515,222 L505,240 L492,255 L475,262 L462,255 L450,242 L440,228 L450,222 L465,212 Z"
+    fill="rgba(0,210,210,0.15)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Odisha -->
+  <path d="M445,280 L468,278 L490,285 L502,300 L500,318 L488,332 L470,340 L452,338 L438,325 L428,308 L428,290 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Gujarat -->
+  <path d="M158,192 L175,242 L188,260 L200,278 L212,295 L218,315 L212,332 L200,345 L185,352 L168,348 L152,336 L140,318 L134,298 L138,275 L145,255 L148,230 L150,208 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Gujarat peninsula (Saurashtra/Kutch) -->
+  <path d="M140,318 L152,336 L162,348 L158,362 L142,368 L125,360 L115,342 L120,324 Z"
+    fill="rgba(0,210,210,0.10)" stroke="#22d3ee" stroke-width="1.1"/>
+
+  <!-- Maharashtra -->
+  <path d="M205,272 L225,278 L248,270 L270,260 L290,248 L308,255 L318,270 L325,290 L320,312 L308,330 L290,342 L270,350 L250,355 L230,348 L212,332 L212,315 L218,295 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Madhya Pradesh —  large central state -->
+  <path d="M290,248 L315,240 L330,228 L348,235 L370,232 L390,245 L405,252 L412,268 L408,285 L395,298 L375,308 L355,315 L335,318 L315,312 L308,295 L308,275 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Chhattisgarh -->
+  <path d="M390,245 L415,248 L428,262 L428,285 L428,305 L415,318 L402,328 L390,322 L378,310 L375,295 L382,278 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Telangana -->
+  <path d="M330,345 L352,338 L372,340 L388,352 L392,370 L385,388 L368,398 L350,402 L332,395 L318,380 L318,362 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Andhra Pradesh (coastal strip) -->
+  <path d="M370,340 L392,340 L415,348 L432,362 L440,380 L435,400 L420,415 L402,422 L385,418 L368,405 L360,390 L362,372 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Karnataka -->
+  <path d="M270,355 L290,348 L315,342 L332,350 L345,365 L348,385 L340,405 L322,418 L300,425 L278,422 L260,412 L250,395 L252,375 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Goa (small) -->
+  <ellipse cx="248" cy="405" rx="12" ry="10"
+    fill="rgba(0,210,210,0.15)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Kerala -->
+  <path d="M260,412 L278,422 L290,438 L295,458 L288,478 L272,490 L255,492 L242,478 L238,458 L242,435 L250,418 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Tamil Nadu -->
+  <path d="M290,425 L322,418 L345,425 L362,440 L368,460 L362,480 L348,498 L330,510 L310,515 L290,508 L272,492 L268,472 L272,452 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <!-- Assam + North-East states -->
+  <path d="M530,170 L558,162 L580,168 L598,185 L595,202 L580,215 L558,222 L538,218 L522,205 L518,188 Z"
+    fill="rgba(0,210,210,0.12)" stroke="#22d3ee" stroke-width="1.2"/>
+
+  <path d="M558,162 L575,150 L595,148 L612,158 L618,175 L608,188 L595,195 L580,192 L568,178 Z"
+    fill="rgba(0,210,210,0.10)" stroke="#22d3ee" stroke-width="1.1"/>
+  <path d="M580,215 L598,210 L615,218 L620,232 L608,242 L592,240 L578,230 Z"
+    fill="rgba(0,210,210,0.10)" stroke="#22d3ee" stroke-width="1.1"/>
+  <path d="M538,218 L558,222 L565,238 L555,252 L538,250 L525,240 L522,225 Z"
+    fill="rgba(0,210,210,0.10)" stroke="#22d3ee" stroke-width="1.1"/>
+
+  <!-- Uttarakhand -->
+  <path d="M328,130 L348,125 L370,132 L382,148 L375,158 L358,162 L342,158 L330,148 Z"
+    fill="rgba(0,210,210,0.10)" stroke="#22d3ee" stroke-width="1.1"/>
+
+  <!-- Sri Lanka — below India tip -->
+  <ellipse cx="318" cy="545" rx="18" ry="26"
+    fill="rgba(0,210,210,0.08)" stroke="#22d3ee" stroke-width="1" opacity="0.7"/>
+
+  <!-- Andaman Islands -->
+  <rect x="620" y="340" width="8" height="40" rx="4"
+    fill="rgba(0,210,210,0.08)" stroke="#22d3ee" stroke-width="0.8" opacity="0.6"/>
+
+  <!-- Coastal glow effect for India boundary -->
+  <path d="M235,52 L310,35 L385,80 L382,115 L370,110 L348,130 L382,148 L405,162 L518,165 L508,180 L515,222 L502,300 L500,318 L488,332 L470,340 L438,380 L435,400 L420,415 L402,422 L368,405 L362,440 L368,460 L348,498 L310,515 L268,472 L255,492 L242,478 L238,458 L252,418 L248,405 L212,332 L140,318 L115,342 L125,360 L142,368 L158,362 L162,348 L152,336 L138,318 L138,275 L150,205 L165,168 L235,112 Z"
+    fill="none" stroke="rgba(0,210,210,0.35)" stroke-width="2" filter="url(#glow)" opacity="0.5"/>
+</svg>
