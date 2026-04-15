@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useVerify } from '../context/VerifyContext'
 import {
@@ -7,35 +7,179 @@ import {
   ratingToVerdict, extractClaimFromUrl, detectInputType,
 } from '../services/api'
 import { runFactEngine } from '../services/factEngine'
+import { computeViralityScore } from '../services/viralityEngine'
+import { geminiReason } from '../services/geminiEngine'
 import type { VerificationEntry } from '../context/VerifyContext'
 import type { FactCheckClaim } from '../services/api'
 import SharedLayout from '../components/SharedLayout'
+
+// Simple in-memory cache for OCR to avoid re-processing same file
+const ocrCache = new Map<string, string>()
 
 const VERDICT_STYLE = {
   REFUTED:   'bg-error text-on-error',
   SUPPORTED: 'bg-tertiary text-on-tertiary',
   UNCERTAIN: 'bg-secondary-fixed-dim text-on-secondary-fixed',
+  MISLEADING:'bg-amber-500 text-white',
 }
 const VERDICT_ICON = {
-  REFUTED: 'cancel', SUPPORTED: 'check_circle', UNCERTAIN: 'help',
+  REFUTED: 'cancel', SUPPORTED: 'check_circle', UNCERTAIN: 'help', MISLEADING: 'warning',
 }
 
 function stableViralScore(text: string): number {
-  // Deterministic score from text hash — no randomness
   let h = 0
   for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) | 0
   return 40 + Math.abs(h % 55)
 }
 
+// ── Canvas-preprocessed OCR for much better accuracy ─────────────────────────
+// Steps: draw to canvas at 2x → grayscale → contrast boost → PNG blob → Tesseract
+async function preprocessImageForOCR(file: File): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    const url = URL.createObjectURL(file)
+    img.onload = () => {
+      try {
+        const SCALE = 2.5  // upsample for better OCR resolution
+        const canvas = document.createElement('canvas')
+        canvas.width  = img.naturalWidth  * SCALE
+        canvas.height = img.naturalHeight * SCALE
+        const ctx = canvas.getContext('2d')!
+
+        // Disable anti-aliasing for sharper edges
+        ctx.imageSmoothingEnabled = false
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+        URL.revokeObjectURL(url)
+
+        // Grayscale + contrast boost
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height)
+        const d = imageData.data
+        for (let i = 0; i < d.length; i += 4) {
+          // Luminance-weighted grayscale
+          const gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]
+          // Contrast stretch: push toward extremes (threshold-like)
+          const contrasted = Math.min(255, Math.max(0, (gray - 128) * 1.6 + 128))
+          d[i] = d[i + 1] = d[i + 2] = contrasted
+        }
+        ctx.putImageData(imageData, 0, 0)
+
+        canvas.toBlob(blob => {
+          if (blob) resolve(blob)
+          else reject(new Error('Canvas toBlob failed'))
+        }, 'image/png')
+      } catch (e) {
+        URL.revokeObjectURL(url)
+        reject(e)
+      }
+    }
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Image load failed')) }
+    img.src = url
+  })
+}
+
+// Clean OCR noise: strip lone characters, normalise whitespace, join broken lines
+function cleanOCRText(raw: string): string {
+  return raw
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => l.length > 2)           // drop very short lines (OCR noise)
+    .join(' ')                            // flatten to single line
+    .replace(/\s{2,}/g, ' ')             // collapse multiple spaces
+    .replace(/[|\[\]{}<>]/g, '')         // strip common OCR artifacts
+    .replace(/^[^a-zA-Z0-9₹$@#]+/, '')  // strip leading junk
+    .trim()
+    .slice(0, 600)                        // max 600 chars for pipeline
+}
+
+// OCR using Tesseract.js with canvas preprocessing
+async function runOCR(file: File): Promise<string> {
+  const cacheKey = `${file.name}-${file.size}`
+  if (ocrCache.has(cacheKey)) return ocrCache.get(cacheKey)!
+
+  // Preprocess → to PNG blob for better accuracy
+  let target: Blob = file
+  try { target = await preprocessImageForOCR(file) } catch { /* use original */ }
+
+  // Dynamic import so it doesn't bloat initial bundle
+  const { createWorker } = await import('tesseract.js')
+  const worker = await createWorker('eng')
+  try {
+    // Tesseract config: uniform text block, preserve spaces
+    await worker.setParameters({
+      tessedit_pageseg_mode: '6' as unknown as number,  // SINGLE_BLOCK
+      preserve_interword_spaces: '1' as unknown as number,
+    })
+    const { data: { text } } = await worker.recognize(target)
+    const result = cleanOCRText(text)
+    ocrCache.set(cacheKey, result)
+    return result
+  } finally {
+    await worker.terminate()
+  }
+}
+
+// ── Continuous Speech-to-text with live interim results ───────────────────────
+function useSpeechRecognition(onResult: (text: string, isFinal: boolean) => void) {
+  const recognitionRef = useRef<SpeechRecognition | null>(null)
+  const [listening, setListening] = useState(false)
+  const [supported, setSupported] = useState(true)
+
+  useEffect(() => {
+    const SpeechRecognitionApi =
+      (window as typeof window & { SpeechRecognition?: typeof SpeechRecognition; webkitSpeechRecognition?: typeof SpeechRecognition })
+        .SpeechRecognition ||
+      (window as typeof window & { webkitSpeechRecognition?: typeof SpeechRecognition })
+        .webkitSpeechRecognition
+    if (!SpeechRecognitionApi) {
+      setSupported(false)
+      return
+    }
+    const rec = new SpeechRecognitionApi()
+    rec.continuous     = true   // keep recording until user stops
+    rec.interimResults = true   // stream partial results live
+    rec.lang           = 'en-IN'
+    rec.maxAlternatives = 1
+
+    rec.onresult = (e: SpeechRecognitionEvent) => {
+      let interim = ''
+      let final   = ''
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const t = e.results[i][0].transcript
+        if (e.results[i].isFinal) final += t + ' '
+        else interim += t
+      }
+      if (final)   onResult(final.trim(),   true)
+      if (interim) onResult(interim.trim(), false)
+    }
+    rec.onerror = () => setListening(false)
+    rec.onend   = () => setListening(false)
+    recognitionRef.current = rec
+  }, [onResult])
+
+  const startListening = useCallback(() => {
+    if (!recognitionRef.current || listening) return
+    setListening(true)
+    recognitionRef.current.start()
+  }, [listening])
+
+  const stopListening = useCallback(() => {
+    recognitionRef.current?.stop()
+    setListening(false)
+  }, [])
+
+  return { listening, supported, startListening, stopListening }
+}
+
 export default function Dashboard() {
   const navigate = useNavigate()
   const { setCurrent, setLoading, isLoading, history } = useVerify()
-  const [claimText, setClaimText]   = useState('')
-  const [trending, setTrending]     = useState<FactCheckClaim[]>([])
-  const [trendLoad, setTrendLoad]   = useState(true)
-  const [activeTab, setActiveTab]   = useState<'text' | 'url' | 'image' | 'audio'>('text')
-  const [mediaFile, setMediaFile]   = useState<File | null>(null)
+  const [claimText, setClaimText]       = useState('')
+  const [trending, setTrending]         = useState<FactCheckClaim[]>([])
+  const [trendLoad, setTrendLoad]       = useState(true)
+  const [activeTab, setActiveTab]       = useState<'text' | 'url' | 'image' | 'audio'>('text')
+  const [mediaFile, setMediaFile]       = useState<File | null>(null)
   const [mediaPreview, setMediaPreview] = useState<string | null>(null)
+  const [ocrStatus, setOcrStatus]       = useState<'idle' | 'reading' | 'done' | 'error'>('idle')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -51,19 +195,46 @@ export default function Dashboard() {
   const total     = history.length
   const avgViral  = stableViralScore(trending.map(t => t.text).join(''))
 
-  const handleFileSelect = (file: File) => {
+  const handleSpeechResult = useCallback((text: string, isFinal: boolean) => {
+    setClaimText(prev => {
+      if (isFinal) return prev ? `${prev} ${text}`.trim() : text
+      // For interim: replace last interim word (show live preview)
+      const base = prev.replace(/\[…[^\]]*\]$/, '').trim()
+      return base ? `${base} […${text}]` : `[…${text}]`
+    })
+  }, [])
+
+  const { listening, supported: sttSupported, startListening, stopListening } =
+    useSpeechRecognition(handleSpeechResult)
+
+  const handleFileSelect = async (file: File) => {
     setMediaFile(file)
     if (file.type.startsWith('image/')) {
       setMediaPreview(URL.createObjectURL(file))
-      setClaimText(`[Image uploaded: ${file.name}]`)
+      setClaimText('')
+      setOcrStatus('reading')
+      try {
+        const extracted = await runOCR(file)
+        if (extracted && extracted.length > 5) {
+          setClaimText(extracted)
+          setOcrStatus('done')
+        } else {
+          setClaimText(`[Image: ${file.name}]`)
+          setOcrStatus('error')
+        }
+      } catch {
+        setClaimText(`[Image: ${file.name}]`)
+        setOcrStatus('error')
+      }
     } else if (file.type.startsWith('audio/')) {
-      setClaimText(`[Audio uploaded: ${file.name}]`)
       setMediaPreview(null)
+      setClaimText(`[Audio: ${file.name} — use microphone for live transcription]`)
+      setOcrStatus('idle')
     }
   }
 
   const handleVerify = async () => {
-    let text = claimText.trim()
+    let text = claimText.trim().replace(/\[…[^\]]*\]$/, '').trim()
     if (!text && !mediaFile) return
     setLoading(true)
     try {
@@ -72,31 +243,45 @@ export default function Dashboard() {
         const extracted = await extractClaimFromUrl(text)
         if (extracted && extracted !== text) text = extracted
       }
-      // For image/audio: use filename or a placeholder claim
-      if ((activeTab === 'image' || activeTab === 'audio') && mediaFile) {
-        text = text || `Media file verification: ${mediaFile.name}`
+      if ((activeTab === 'image' || activeTab === 'audio') && mediaFile && !text) {
+        text = `Media file verification: ${mediaFile.name}`
       }
 
+      // ── Step 1: collect all evidence in parallel ──────────────────
       const [fcRes, sentRes, newsRes] = await Promise.all([
-        factCheckQuery(text),
-        analyzeSentiment(text),
-        fetchRelatedNews(text),
+        factCheckQuery(text).catch(() => ({ claims: [] })),
+        analyzeSentiment(text).catch(() => []),
+        fetchRelatedNews(text).catch(() => []),
       ])
-      const claims  = fcRes.claims ?? []
+      const claims = fcRes.claims ?? []
 
-      // Run the full 9-step Fact Engine pipeline
+      // ── Step 2: Run local fact engine ─────────────────────────────
       const structured = runFactEngine(text, claims, newsRes, sentRes)
+
+      // ── Step 3: Compute virality ──────────────────────────────────
+      const negativity = (sentRes as { label: string; score: number }[])?.find?.(s => s.label === 'NEGATIVE')?.score ?? 0
+      const virality = computeViralityScore(text, newsRes.length, claims.length, negativity)
+
+      // ── Step 4: Gemini final reasoning (async, best-effort) ───────
+      // Only runs if VITE_GEMINI_API_KEY is set
+      const geminiResult = await geminiReason(text, claims, newsRes, virality, sentRes).catch(() => null)
+
+      // Merge: Gemini overrides verdict + confidence + reasoning if successful
+      const finalVerdict    = geminiResult?.verdict    ?? structured.verdict
+      const finalConfidence = geminiResult?.confidence ?? structured.credibility_score
+      const finalReasoning  = geminiResult?.explanation ?? structured.reasoning
+      const finalKeyFact    = geminiResult?.key_fact    ?? structured.key_fact
 
       const entry: VerificationEntry = {
         id: `vcr-${Date.now()}`,
         claim: text.length > 200 ? text.slice(0, 200) + '\u2026' : text,
-        verdict:           structured.verdict,
-        confidence:        structured.credibility_score,   // legacy alias
-        credibility_score: structured.credibility_score,
-        summary:           structured.reasoning,           // legacy alias
-        reasoning:         structured.reasoning,
-        explanation:       structured.reasoning,           // backward compat
-        key_fact:          structured.key_fact,
+        verdict:           finalVerdict,
+        confidence:        finalConfidence,
+        credibility_score: finalConfidence,
+        summary:           finalReasoning,
+        reasoning:         finalReasoning,
+        explanation:       finalReasoning,
+        key_fact:          finalKeyFact,
         claim_type:        structured.claim_type,
         topic:             structured.topic,
         evidence_log:      structured.evidence_log,
@@ -109,6 +294,8 @@ export default function Dashboard() {
               : mediaFile?.type.startsWith('audio/') ? 'Audio Upload'
               : 'User Input',
         timestamp: new Date().toISOString(),
+        virality_score: virality.score,
+        virality_label: virality.label,
       }
       setCurrent(entry)
       navigate('/verdict')
@@ -126,17 +313,17 @@ export default function Dashboard() {
   ] as const
 
   return (
-    <SharedLayout activePage="dashboard" mainClassName="pb-12 px-6">
-      <div className="max-w-7xl mx-auto space-y-8 pt-8">
+    <SharedLayout activePage="dashboard" mainClassName="pb-4 px-4 md:px-6">
+      <div className="max-w-7xl mx-auto space-y-6 pt-6">
 
-        {/* ── Hero / Input ───────────────────────────────────────── */}
-        <section className="relative overflow-hidden rounded-[2rem] bg-surface-container-low p-8 md:p-10">
+        {/* ── Hero / Input ─────────────────────────────────────────── */}
+        <section className="relative overflow-hidden rounded-[1.5rem] md:rounded-[2rem] bg-surface-container-low p-5 md:p-10">
           <div
             className="absolute top-0 right-0 w-1/2 h-full opacity-10 pointer-events-none"
             style={{ backgroundImage: 'radial-gradient(circle at 80% 50%, #004d64 0%, transparent 70%)' }}
           />
           <div className="relative z-10 max-w-3xl">
-            <div className="flex items-center gap-2 mb-4">
+            <div className="flex items-center gap-2 mb-3 md:mb-4">
               <div className="flex items-center gap-2 px-3 py-1 bg-error/10 rounded-full">
                 <span className="relative flex h-2 w-2">
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-error opacity-75" />
@@ -145,39 +332,58 @@ export default function Dashboard() {
                 <span className="text-[10px] font-bold text-error uppercase tracking-widest">India Radar Live</span>
               </div>
             </div>
-            <h1 className="text-4xl md:text-5xl font-extrabold font-headline tracking-tighter text-on-surface mb-3">
-              Intercept the{' '}
-              <span className="bg-gradient-to-r from-primary to-tertiary bg-clip-text text-transparent">Viral Wave.</span>
+
+            {/* Mobile-friendly headline (matches Stitch design) */}
+            <h1 className="text-3xl md:text-5xl font-extrabold font-headline tracking-tighter text-on-surface mb-2 md:mb-3 leading-tight">
+              Verify the{' '}
+              <span className="bg-gradient-to-r from-primary to-tertiary bg-clip-text text-transparent">Internet's Noise.</span>
             </h1>
-            <p className="text-on-surface-variant text-base mb-6 font-body max-w-lg">
-              Paste a claim, screenshot, audio or URL. Our multi-source engine verifies it in real time across India's information landscape.
+            <p className="text-on-surface-variant text-sm md:text-base mb-5 md:mb-6 font-body max-w-lg leading-relaxed">
+              Paste a link, text, or upload a screenshot to reveal the truth behind viral narratives.
             </p>
 
-            {/* Input type tabs */}
-            <div className="flex gap-1 mb-4 bg-surface-container-lowest rounded-xl p-1 w-fit">
+            {/* Input type tabs — scrollable on mobile */}
+            <div className="flex gap-1 mb-4 bg-surface-container-lowest rounded-xl p-1 w-fit overflow-x-auto max-w-full">
               {TABS.map(t => (
                 <button
                   key={t.id}
-                  onClick={() => { setActiveTab(t.id); setClaimText(''); setMediaFile(null); setMediaPreview(null) }}
-                  className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold transition-all ${
+                  onClick={() => { setActiveTab(t.id); setClaimText(''); setMediaFile(null); setMediaPreview(null); setOcrStatus('idle') }}
+                  className={`flex items-center gap-1 md:gap-1.5 px-2 md:px-3 py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap flex-shrink-0 ${
                     activeTab === t.id
                       ? 'bg-primary text-white shadow-sm'
                       : 'text-on-surface-variant hover:bg-surface-container'
                   }`}
                 >
                   <span className="material-symbols-outlined text-sm">{t.icon}</span>
-                  {t.label}
+                  <span className="hidden sm:inline">{t.label}</span>
                 </button>
               ))}
             </div>
 
             {/* Input area */}
-            <div className="bg-surface-container-lowest p-2 rounded-2xl shadow-sm border border-outline-variant/10">
+            <div className="bg-surface-container-lowest rounded-[1.5rem] shadow-sm border border-outline-variant/10">
               {(activeTab === 'image' || activeTab === 'audio') ? (
-                <div className="flex flex-col gap-2 p-3">
+                <div className="p-3 space-y-3">
+                  {/* Image preview */}
                   {mediaPreview && (
-                    <img src={mediaPreview} alt="Preview" className="max-h-40 rounded-xl object-cover border border-outline-variant/10" />
+                    <img src={mediaPreview} alt="Preview" className="max-h-40 w-full rounded-xl object-cover border border-outline-variant/10" />
                   )}
+                  {/* OCR status badge */}
+                  {activeTab === 'image' && ocrStatus !== 'idle' && (
+                    <div className={`flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-bold ${
+                      ocrStatus === 'reading' ? 'bg-primary/10 text-primary' :
+                      ocrStatus === 'done' ? 'bg-tertiary/10 text-tertiary' :
+                      'bg-error/10 text-error'
+                    }`}>
+                      {ocrStatus === 'reading' && <span className="material-symbols-outlined text-sm animate-spin">sync</span>}
+                      {ocrStatus === 'done' && <span className="material-symbols-outlined text-sm">check_circle</span>}
+                      {ocrStatus === 'error' && <span className="material-symbols-outlined text-sm">warning</span>}
+                      {ocrStatus === 'reading' ? 'Extracting text from image...' :
+                       ocrStatus === 'done' ? 'Text extracted successfully' :
+                       'Could not extract text — using filename'}
+                    </div>
+                  )}
+                  {/* Drop zone */}
                   <div
                     onClick={() => fileInputRef.current?.click()}
                     className="border-2 border-dashed border-outline-variant/40 rounded-xl p-6 text-center cursor-pointer hover:border-primary/50 hover:bg-primary/5 transition-all"
@@ -186,7 +392,10 @@ export default function Dashboard() {
                       {activeTab === 'image' ? 'add_photo_alternate' : 'audio_file'}
                     </span>
                     <p className="text-sm font-semibold text-on-surface-variant">
-                      {mediaFile ? mediaFile.name : `Click to upload ${activeTab === 'image' ? 'image (JPG, PNG, WebP)' : 'audio (MP3, WAV, M4A)'}`}
+                      {mediaFile ? mediaFile.name : `Tap to upload ${activeTab === 'image' ? 'image (JPG, PNG, WebP)' : 'audio (MP3, WAV, M4A)'}`}
+                    </p>
+                    <p className="text-xs text-outline mt-1">
+                      {activeTab === 'image' ? 'Text will be extracted automatically' : 'Or use microphone below'}
                     </p>
                     <input
                       ref={fileInputRef}
@@ -196,75 +405,137 @@ export default function Dashboard() {
                       onChange={e => e.target.files?.[0] && handleFileSelect(e.target.files[0])}
                     />
                   </div>
-                  {mediaFile && (
-                    <p className="text-xs text-outline text-center">
-                      File selected: <span className="font-bold text-primary">{mediaFile.name}</span>
-                    </p>
+                  {/* Audio: Live microphone / extracted text */}
+                  {activeTab === 'audio' && (
+                    <div className="space-y-2">
+                      {sttSupported ? (
+                        <button
+                          onClick={listening ? stopListening : startListening}
+                          className={`w-full flex items-center justify-center gap-2 py-3 rounded-xl font-bold text-sm transition-all ${
+                            listening
+                              ? 'bg-error text-white animate-pulse'
+                              : 'bg-primary/10 text-primary hover:bg-primary/20'
+                          }`}
+                        >
+                          <span className="material-symbols-outlined text-lg">{listening ? 'stop' : 'mic'}</span>
+                          {listening ? 'Listening... tap to stop' : 'Tap to speak your claim'}
+                        </button>
+                      ) : (
+                        <p className="text-xs text-center text-outline">Live speech not supported in this browser. Use Chrome or Edge.</p>
+                      )}
+                      {claimText && !claimText.startsWith('[') && (
+                        <div className="bg-surface-container rounded-xl p-3">
+                          <p className="text-xs text-outline uppercase font-bold mb-1">Transcription</p>
+                          <p className="text-sm text-on-surface">{claimText}</p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {/* Extracted text edit field */}
+                  {claimText && (activeTab === 'image' || activeTab === 'audio') && (
+                    <div>
+                      <p className="text-xs text-outline uppercase font-bold mb-1 px-1">
+                        {activeTab === 'image' ? 'Extracted text (edit if needed)' : 'Transcription'}
+                      </p>
+                      <textarea
+                        value={claimText}
+                        onChange={e => setClaimText(e.target.value)}
+                        rows={3}
+                        className="w-full bg-surface-container border-none focus:ring-2 focus:ring-primary/30 rounded-xl px-3 py-2 text-sm text-on-surface resize-none outline-none"
+                      />
+                    </div>
                   )}
                 </div>
               ) : (
-                <div className="flex flex-col md:flex-row gap-2">
-                  <div className="flex-1 flex items-center px-4">
-                    <span className="material-symbols-outlined text-primary mr-3">
+                <div className="flex flex-col gap-2 p-4">
+                  <div className="flex items-start gap-3">
+                    <span className="material-symbols-outlined text-primary mt-1 flex-shrink-0">
                       {activeTab === 'url' ? 'link' : 'edit_note'}
                     </span>
-                    <input
-                      className="w-full border-none bg-transparent focus:ring-0 outline-none text-on-surface placeholder:text-outline/60 font-body text-sm"
-                      placeholder={activeTab === 'url' ? 'Paste URL to verify (news article, social post, etc.)...' : 'Paste claim, headline or viral text to verify...'}
-                      type={activeTab === 'url' ? 'url' : 'text'}
+                    <textarea
+                      className="w-full border-none bg-transparent focus:ring-0 outline-none text-on-surface placeholder:text-outline/60 font-body text-sm resize-none min-h-[80px] md:min-h-[100px]"
+                      placeholder={activeTab === 'url'
+                        ? 'Paste URL to verify (news article, social post, etc.)...'
+                        : 'Paste claim, headline or viral text to verify...'}
                       value={claimText}
                       onChange={e => setClaimText(e.target.value)}
-                      onKeyDown={e => e.key === 'Enter' && handleVerify()}
+                      onKeyDown={e => e.key === 'Enter' && e.ctrlKey && handleVerify()}
                     />
                   </div>
                 </div>
               )}
 
-              <div className="flex gap-2 p-1 mt-1 justify-end">
+              {/* Actions row */}
+              <div className="flex items-center justify-between p-3 pt-1 border-t border-outline-variant/10">
+                <div className="flex gap-2">
+                  {/* Attachment button */}
+                  <button
+                    onClick={() => { setActiveTab('image'); setClaimText(''); setMediaFile(null); setMediaPreview(null); setOcrStatus('idle') }}
+                    className="p-2 rounded-xl bg-surface-container-low text-on-surface-variant hover:bg-surface-container-high transition-colors"
+                    title="Upload image"
+                  >
+                    <span className="material-symbols-outlined text-[18px]">add_photo_alternate</span>
+                  </button>
+                  {/* Mic button */}
+                  <button
+                    onClick={() => { setActiveTab('audio'); setClaimText(''); setMediaFile(null) }}
+                    className="p-2 rounded-xl bg-surface-container-low text-on-surface-variant hover:bg-surface-container-high transition-colors"
+                    title="Audio / speech"
+                  >
+                    <span className="material-symbols-outlined text-[18px]">mic</span>
+                  </button>
+                </div>
                 <button
                   id="verify-radar-btn"
                   onClick={handleVerify}
-                  disabled={isLoading || (!claimText.trim() && !mediaFile)}
-                  className="flex items-center gap-2 px-6 py-3 bg-gradient-to-br from-primary to-primary-container text-white rounded-xl shadow-lg hover:shadow-primary/20 transition-all active:scale-95 disabled:opacity-60 disabled:cursor-not-allowed min-w-[160px] justify-center"
+                  disabled={isLoading || (!claimText.trim() && !mediaFile) || ocrStatus === 'reading'}
+                  className="flex items-center gap-2 px-5 py-3 bg-gradient-to-br from-primary to-primary-container text-white rounded-xl shadow-lg hover:shadow-primary/20 transition-all active:scale-95 disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   {isLoading
                     ? <><span className="material-symbols-outlined text-sm animate-spin">sync</span><span className="text-sm font-bold uppercase tracking-widest">Scanning…</span></>
-                    : <><span className="text-sm font-bold uppercase tracking-widest">Verify Now</span><span className="material-symbols-outlined text-sm">arrow_forward</span></>}
+                    : <><span className="text-sm font-bold uppercase tracking-widest">Run Radar</span><span className="material-symbols-outlined text-sm">arrow_forward</span></>}
                 </button>
               </div>
             </div>
           </div>
         </section>
 
-        {/* ── Live Stats Bar ─────────────────────────────────────── */}
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+        {/* ── Live Stats Bar ─────────────────────────────────────────── */}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 md:gap-4">
           {[
             { label: 'Misinformation Detected', val: refuted,   icon: 'cancel',        cls: 'border-error   text-error',    sub: 'Refuted claims' },
             { label: 'Claims Supported',         val: supported, icon: 'check_circle',  cls: 'border-tertiary text-tertiary', sub: 'Verified accurate' },
             { label: 'Under Investigation',      val: uncertain, icon: 'help',          cls: 'border-secondary text-secondary', sub: 'Awaiting consensus' },
             { label: 'Avg Viral Probability',    val: `${avgViral}%`, icon: 'trending_up', cls: 'border-primary text-primary', sub: 'Based on live feed' },
           ].map(s => (
-            <div key={s.label} className={`bg-surface-container-lowest p-5 rounded-2xl border-l-4 ${s.cls.split(' ')[0]} shadow-sm`}>
-              <div className="flex items-center gap-2 mb-2">
-                <span className={`material-symbols-outlined text-sm ${s.cls.split(' ')[1]}`} style={{ fontVariationSettings: "'FILL' 1" }}>{s.icon}</span>
-                <p className="text-[10px] font-bold text-outline uppercase tracking-widest">{s.label}</p>
+            <div key={s.label} className={`bg-surface-container-lowest p-4 md:p-5 rounded-2xl border-l-4 ${s.cls.split(' ')[0]} shadow-sm`}>
+              <div className="flex items-center gap-1.5 mb-1.5">
+                <span className={`material-symbols-outlined text-xs ${s.cls.split(' ')[1]}`} style={{ fontVariationSettings: "'FILL' 1" }}>{s.icon}</span>
+                <p className="text-[9px] md:text-[10px] font-bold text-outline uppercase tracking-widest leading-tight">{s.label}</p>
               </div>
-              <h3 className={`text-3xl font-black font-headline ${s.cls.split(' ')[1]}`}>{s.val}</h3>
-              <p className="text-[10px] text-on-surface-variant mt-1 font-medium">{s.sub}</p>
+              <h3 className={`text-2xl md:text-3xl font-black font-headline ${s.cls.split(' ')[1]}`}>{s.val}</h3>
+              <p className="text-[10px] text-on-surface-variant mt-0.5 font-medium">{s.sub}</p>
             </div>
           ))}
         </div>
 
-        {/* ── Main Bento Grid ────────────────────────────────────── */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* ── Main Bento Grid ──────────────────────────────────────── */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 md:gap-6">
 
-          {/* LEFT: Live Trending */}
+          {/* LEFT: Live Viral Radar */}
           <div className="lg:col-span-8">
-            <div className="bg-surface-container-lowest rounded-2xl p-6 shadow-sm">
-              <div className="flex justify-between items-center mb-6">
-                <div>
-                  <h2 className="text-xl font-bold font-headline text-on-surface">Live Trending — India</h2>
-                  <p className="text-xs text-on-surface-variant mt-0.5">Real-time fact-checks via Google Fact Check API</p>
+            <div className="bg-surface-container-lowest rounded-2xl p-4 md:p-6 shadow-sm">
+              <div className="flex justify-between items-center mb-4 md:mb-6">
+                <div className="flex items-center gap-3">
+                  {/* Live pulsing dot */}
+                  <div className="relative flex h-3 w-3">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary opacity-75" />
+                    <span className="relative inline-flex rounded-full h-3 w-3 bg-primary" />
+                  </div>
+                  <div>
+                    <h2 className="text-base md:text-xl font-bold font-headline text-on-surface">Live Viral Radar</h2>
+                    <p className="text-[10px] text-on-surface-variant">Real-time fact-checks via Google Fact Check API</p>
+                  </div>
                 </div>
                 <button onClick={() => navigate('/history')} className="text-xs font-bold text-primary hover:underline flex items-center gap-1">
                   View All <span className="material-symbols-outlined text-xs">arrow_forward</span>
@@ -272,53 +543,141 @@ export default function Dashboard() {
               </div>
 
               {trendLoad ? (
-                <div className="space-y-4">{[1,2,3].map(i => <div key={i} className="h-20 bg-surface-container-low rounded-xl animate-pulse" />)}</div>
+                <div className="space-y-3">{[1,2,3].map(i => <div key={i} className="h-16 md:h-20 bg-surface-container-low rounded-xl animate-pulse" />)}</div>
               ) : trending.length > 0 ? (
-                <div className="space-y-3">
-                  {trending.slice(0, 6).map((claim, i) => {
-                    const firstReview = claim.claimReview[0]
-                    const verdict = firstReview ? ratingToVerdict(firstReview.textualRating) : 'UNCERTAIN'
-                    const vp = stableViralScore(claim.text)
-                    return (
-                      <div
-                        key={i}
-                        className="flex items-start justify-between p-4 bg-surface-container-low rounded-xl hover:translate-x-1 hover:shadow-sm cursor-pointer gap-4 transition-all"
-                        onClick={() => { setClaimText(claim.text); setActiveTab('text') }}
-                      >
-                        <div className="flex items-start gap-3 flex-1 min-w-0">
-                          <span className={`material-symbols-outlined text-sm mt-0.5 flex-shrink-0 ${
-                            verdict === 'REFUTED' ? 'text-error' : verdict === 'SUPPORTED' ? 'text-tertiary' : 'text-secondary'
-                          }`} style={{ fontVariationSettings: "'FILL' 1" }}>{VERDICT_ICON[verdict]}</span>
-                          <div className="min-w-0">
-                            <h4 className="text-sm font-bold text-on-surface line-clamp-2">{claim.text}</h4>
-                            <div className="flex items-center gap-2 mt-1">
-                              {firstReview && <p className="text-[10px] text-on-surface-variant uppercase tracking-tighter">{firstReview.publisher.name}</p>}
-                              <span className="text-[10px] text-outline">·</span>
-                              <p className="text-[10px] text-on-surface-variant">Viral prob: <span className="font-bold text-primary">{vp}%</span></p>
+                // Mobile: Bento-card style. Desktop: list rows.
+                <>
+                  {/* Large featured card (mobile only) */}
+                  <div className="md:hidden">
+                    {trending.slice(0, 1).map((claim, i) => {
+                      const firstReview = claim.claimReview[0]
+                      const verdict = firstReview ? ratingToVerdict(firstReview.textualRating) : 'UNCERTAIN'
+                      const vp = stableViralScore(claim.text)
+                      return (
+                        <div
+                          key={i}
+                          onClick={() => { setClaimText(claim.text); setActiveTab('text') }}
+                          className="bg-surface-container-low rounded-3xl p-5 mb-3 relative overflow-hidden cursor-pointer"
+                        >
+                          <div className="absolute top-4 right-4">
+                            <span className={`${VERDICT_STYLE[verdict]} px-3 py-1 rounded-full text-[10px] font-extrabold uppercase tracking-widest shadow-sm`}>
+                              {verdict}
+                            </span>
+                          </div>
+                          <div className="space-y-3 pr-16">
+                            <div className="flex items-center gap-2">
+                              <span className="material-symbols-outlined text-sm text-primary">trending_up</span>
+                              <span className="text-[10px] font-bold text-on-surface-variant tracking-wider uppercase">
+                                {firstReview?.publisher.name ?? 'Trending'}
+                              </span>
+                            </div>
+                            <h3 className="text-base font-bold leading-snug text-on-surface line-clamp-3">{claim.text}</h3>
+                            <div className="flex items-center gap-3">
+                              <span className="text-xs text-outline">Viral prob: <span className="font-bold text-primary">{vp}%</span></span>
+                              {verdict === 'REFUTED' && (
+                                <a href="https://cybercrime.gov.in" target="_blank" rel="noopener noreferrer"
+                                  onClick={e => e.stopPropagation()}
+                                  className="text-[10px] font-bold text-error flex items-center gap-1">
+                                  <span className="material-symbols-outlined text-[12px]">security</span>Report
+                                </a>
+                              )}
                             </div>
                           </div>
                         </div>
-                        <div className="flex flex-col items-end gap-2 flex-shrink-0">
-                          <span className={`${VERDICT_STYLE[verdict]} px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest`}>
-                            {verdict}
-                          </span>
-                          {verdict === 'REFUTED' && (
-                            <a
-                              href="https://cybercrime.gov.in"
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              onClick={e => e.stopPropagation()}
-                              className="flex items-center gap-1 text-[9px] font-bold text-error bg-error/10 px-2 py-1 rounded-lg hover:bg-error/20 transition-colors"
+                      )
+                    })}
+
+                    {/* 2-col small cards */}
+                    {trending.length > 1 && (
+                      <div className="grid grid-cols-2 gap-3 mb-3">
+                        {trending.slice(1, 3).map((claim, i) => {
+                          const firstReview = claim.claimReview[0]
+                          const verdict = firstReview ? ratingToVerdict(firstReview.textualRating) : 'UNCERTAIN'
+                          return (
+                            <div
+                              key={i}
+                              onClick={() => { setClaimText(claim.text); setActiveTab('text') }}
+                              className="bg-surface-container-lowest border border-outline-variant/10 rounded-3xl p-4 space-y-2 shadow-sm cursor-pointer"
                             >
-                              <span className="material-symbols-outlined text-[10px]">security</span>
-                              Report to Cybercrime
-                            </a>
-                          )}
-                        </div>
+                              <span className={`${VERDICT_STYLE[verdict]} px-2 py-0.5 rounded-full text-[9px] font-extrabold uppercase tracking-widest`}>
+                                {verdict}
+                              </span>
+                              <h3 className="text-xs font-bold text-on-surface line-clamp-3">{claim.text}</h3>
+                              <p className="text-[10px] text-outline font-semibold uppercase">{firstReview?.publisher.name ?? 'Source'}</p>
+                            </div>
+                          )
+                        })}
                       </div>
-                    )
-                  })}
-                </div>
+                    )}
+
+                    {/* Remaining claims as list rows */}
+                    <div className="space-y-2">
+                      {trending.slice(3, 6).map((claim, i) => {
+                        const firstReview = claim.claimReview[0]
+                        const verdict = firstReview ? ratingToVerdict(firstReview.textualRating) : 'UNCERTAIN'
+                        const vp = stableViralScore(claim.text)
+                        return (
+                          <div
+                            key={i}
+                            onClick={() => { setClaimText(claim.text); setActiveTab('text') }}
+                            className="flex items-center gap-3 p-3 bg-surface-container-low rounded-2xl cursor-pointer"
+                          >
+                            <div className="flex-1 min-w-0">
+                              <p className="text-xs font-bold text-on-surface line-clamp-2">{claim.text}</p>
+                              <div className="flex items-center gap-2 mt-1">
+                                <span className="text-[10px] text-outline">Viral prob: <span className="font-bold text-primary">{vp}%</span></span>
+                                {firstReview && <span className="text-[9px] text-on-surface-variant">• {firstReview.publisher.name}</span>}
+                              </div>
+                            </div>
+                            <span className={`${VERDICT_STYLE[verdict]} px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest flex-shrink-0`}>
+                              {verdict}
+                            </span>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Desktop: standard list rows */}
+                  <div className="hidden md:block space-y-3">
+                    {trending.slice(0, 6).map((claim, i) => {
+                      const firstReview = claim.claimReview[0]
+                      const verdict = firstReview ? ratingToVerdict(firstReview.textualRating) : 'UNCERTAIN'
+                      const vp = stableViralScore(claim.text)
+                      return (
+                        <div
+                          key={i}
+                          className="flex items-start justify-between p-4 bg-surface-container-low rounded-xl hover:translate-x-1 hover:shadow-sm cursor-pointer gap-4 transition-all"
+                          onClick={() => { setClaimText(claim.text); setActiveTab('text') }}
+                        >
+                          <div className="flex items-start gap-3 flex-1 min-w-0">
+                            <span className={`material-symbols-outlined text-sm mt-0.5 flex-shrink-0 ${
+                              verdict === 'REFUTED' ? 'text-error' : verdict === 'SUPPORTED' ? 'text-tertiary' : 'text-secondary'
+                            }`} style={{ fontVariationSettings: "'FILL' 1" }}>{VERDICT_ICON[verdict]}</span>
+                            <div className="min-w-0">
+                              <h4 className="text-sm font-bold text-on-surface line-clamp-2">{claim.text}</h4>
+                              <div className="flex items-center gap-2 mt-1">
+                                {firstReview && <p className="text-[10px] text-on-surface-variant uppercase tracking-tighter">{firstReview.publisher.name}</p>}
+                                <span className="text-[10px] text-outline">·</span>
+                                <p className="text-[10px] text-on-surface-variant">Viral prob: <span className="font-bold text-primary">{vp}%</span></p>
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex flex-col items-end gap-2 flex-shrink-0">
+                            <span className={`${VERDICT_STYLE[verdict]} px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest`}>{verdict}</span>
+                            {verdict === 'REFUTED' && (
+                              <a href="https://cybercrime.gov.in" target="_blank" rel="noopener noreferrer"
+                                onClick={e => e.stopPropagation()}
+                                className="flex items-center gap-1 text-[9px] font-bold text-error bg-error/10 px-2 py-1 rounded-lg hover:bg-error/20 transition-colors">
+                                <span className="material-symbols-outlined text-[10px]">security</span>Report to Cybercrime
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </>
               ) : (
                 <div className="space-y-3">
                   {history.slice(0, 5).map(entry => (
@@ -332,11 +691,16 @@ export default function Dashboard() {
                           <p className="text-[10px] text-on-surface-variant uppercase tracking-tighter mt-0.5">{entry.source} · {new Date(entry.timestamp).toLocaleDateString('en-IN',{day:'numeric',month:'short'})}</p>
                         </div>
                       </div>
-                      <span className={`px-2 py-0.5 ${VERDICT_STYLE[entry.verdict]} rounded-full text-[9px] font-black uppercase tracking-widest flex-shrink-0 ml-3`}>
-                        {entry.verdict}
-                      </span>
+                      <span className={`px-2 py-0.5 ${VERDICT_STYLE[entry.verdict]} rounded-full text-[9px] font-black uppercase tracking-widest flex-shrink-0 ml-3`}>{entry.verdict}</span>
                     </div>
                   ))}
+                  {history.length === 0 && (
+                    <div className="text-center py-12 text-on-surface-variant">
+                      <span className="material-symbols-outlined text-4xl mb-2 block text-outline">radar</span>
+                      <p className="text-sm font-semibold">No trending claims loaded.</p>
+                      <p className="text-xs mt-1">Verify your first claim above ↑</p>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -344,20 +708,20 @@ export default function Dashboard() {
 
           {/* RIGHT: India Mis-info Pulse */}
           <div className="lg:col-span-4">
-            <div className="bg-surface-container-high rounded-[2rem] p-6 h-full shadow-sm space-y-6">
+            <div className="bg-surface-container-high rounded-[2rem] p-5 md:p-6 shadow-sm space-y-5 md:space-y-6">
               <div className="flex items-center justify-between">
-                <h2 className="text-lg font-bold font-headline text-on-surface">India Mis-info Pulse</h2>
+                <h2 className="text-base md:text-lg font-bold font-headline text-on-surface">India Mis-info Pulse</h2>
                 <div className="flex items-center gap-1.5 px-2 py-1 bg-error/10 rounded-full">
                   <span className="animate-ping inline-flex h-1.5 w-1.5 rounded-full bg-error opacity-75" />
                   <span className="text-[9px] font-bold text-error uppercase">Live</span>
                 </div>
               </div>
 
-              <div className="space-y-4">
+              <div className="space-y-3 md:space-y-4">
                 {[
-                  { label: 'Refuted / False',  count: refuted,   color: 'bg-error',    pct: total ? Math.round((refuted/Math.max(total,1))*100) : 42 },
-                  { label: 'Supported / True', count: supported, color: 'bg-tertiary',  pct: total ? Math.round((supported/Math.max(total,1))*100) : 28 },
-                  { label: 'Uncertain',         count: uncertain, color: 'bg-secondary', pct: total ? Math.round((uncertain/Math.max(total,1))*100) : 30 },
+                  { label: 'Refuted / False',  count: refuted,   color: 'bg-error',    pct: total ? Math.round((refuted/Math.max(total,1))*100) : 63 },
+                  { label: 'Supported / True', count: supported, color: 'bg-tertiary',  pct: total ? Math.round((supported/Math.max(total,1))*100) : 26 },
+                  { label: 'Uncertain',         count: uncertain, color: 'bg-secondary', pct: total ? Math.round((uncertain/Math.max(total,1))*100) : 11 },
                 ].map(v => (
                   <div key={v.label}>
                     <div className="flex justify-between items-center mb-1.5">

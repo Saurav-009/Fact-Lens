@@ -5,9 +5,10 @@ import { getSentimentMetrics } from '../services/api'
 import SharedLayout from '../components/SharedLayout'
 
 const VERDICT_CONFIG = {
-  REFUTED:   { badge: 'bg-error text-on-error',         icon: 'cancel',        label: 'REFUTED' },
-  SUPPORTED: { badge: 'bg-tertiary text-on-tertiary',   icon: 'check_circle',  label: 'SUPPORTED' },
-  UNCERTAIN: { badge: 'bg-secondary text-on-secondary', icon: 'help',          label: 'UNCERTAIN' },
+  REFUTED:    { badge: 'bg-error text-on-error',           icon: 'cancel',       label: 'REFUTED' },
+  SUPPORTED:  { badge: 'bg-tertiary text-on-tertiary',     icon: 'check_circle', label: 'SUPPORTED' },
+  UNCERTAIN:  { badge: 'bg-secondary text-on-secondary',   icon: 'help',         label: 'UNCERTAIN' },
+  MISLEADING: { badge: 'bg-amber-500 text-white',          icon: 'warning',      label: 'MISLEADING' },
 } as const
 
 const CLAIM_TYPE_CONFIG = {
@@ -52,10 +53,10 @@ export default function Verdict() {
           </div>
           <div>
             <h2 className="text-2xl font-extrabold text-primary font-headline mb-2">Scanning Claim…</h2>
-            <p className="text-on-surface-variant text-sm">Querying Fact Check DB · Sentiment Analysis · News Retrieval</p>
+            <p className="text-on-surface-variant text-sm">Querying Fact Check DB · Sentiment Analysis · News Retrieval · Gemini AI</p>
           </div>
           <div className="flex justify-center gap-2">
-            {['Fact Check', 'Sentiment', 'News'].map(step => (
+            {['Fact Check', 'Sentiment', 'News', 'Gemini'].map(step => (
               <span key={step} className="px-3 py-1 bg-surface-container rounded-full text-xs font-bold text-outline animate-pulse">{step}</span>
             ))}
           </div>
@@ -86,29 +87,78 @@ export default function Verdict() {
   ).slice(0, 5)
 
   return (
-    <SharedLayout activePage="verdict" mainClassName="p-8">
+    <SharedLayout activePage="verdict" mainClassName="px-4 py-6 md:p-8">
       <>
-        <div className="max-w-7xl mx-auto space-y-8">
-
+        <div className="max-w-7xl mx-auto space-y-6 md:space-y-8">
 
           {/* Breadcrumb */}
-          <div className="flex items-center gap-2 text-sm text-on-surface-variant mb-4">
-            <button onClick={() => navigate('/live-radar')} className="flex items-center gap-1 hover:text-primary transition-colors">
-              <span className="material-symbols-outlined text-sm">arrow_back</span><span>Back to Radar</span>
+          <div className="flex items-center gap-2 text-sm text-on-surface-variant mb-4 flex-wrap">
+            <button onClick={() => navigate('/')} className="flex items-center gap-1 hover:text-primary transition-colors">
+              <span className="material-symbols-outlined text-sm">arrow_back</span><span>Home</span>
             </button>
-            <span className="mx-2">/</span>
-            <span className="font-semibold text-primary">Case ID: #{current.id.slice(-6).toUpperCase()}</span>
-            <span className="mx-2 text-outline">·</span>
-            <span className="px-2 py-0.5 bg-surface-container rounded text-xs font-bold text-outline uppercase">{current.category}</span>
+            <span className="mx-1 hidden sm:inline">/</span>
+            <button onClick={() => navigate('/live-radar')} className="hidden sm:flex items-center gap-1 hover:text-primary transition-colors">
+              <span>Live Radar</span>
+            </button>
+            <span className="mx-1 hidden sm:inline">/</span>
+            <span className="font-semibold text-primary text-xs">Case #{current.id.slice(-6).toUpperCase()}</span>
+            <span className="mx-1 text-outline hidden sm:inline">·</span>
+            <span className="px-2 py-0.5 bg-surface-container rounded text-xs font-bold text-outline uppercase hidden sm:inline">{current.category}</span>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+          {/* Virality / Sharing strip */}
+          {(current.virality_score !== undefined) && (
+            <div className="flex flex-wrap items-center gap-3 px-4 py-3 bg-surface-container-low rounded-2xl border border-outline-variant/10">
+              <div className="flex items-center gap-2">
+                <span className="material-symbols-outlined text-sm text-primary">trending_up</span>
+                <span className="text-xs font-bold text-on-surface-variant uppercase tracking-widest">Virality</span>
+                <span className={`px-3 py-1 rounded-full text-[11px] font-black uppercase tracking-wider ${
+                  current.virality_label === 'Exploding' ? 'bg-error/15 text-error' :
+                  current.virality_label === 'Rising' ? 'bg-primary/10 text-primary' :
+                  'bg-surface-container text-outline'
+                }`}>
+                  {current.virality_score}% · {current.virality_label}
+                </span>
+              </div>
+              <div className="h-2 flex-1 bg-surface-container-high rounded-full overflow-hidden min-w-[80px]">
+                <div
+                  className={`h-full rounded-full transition-all ${
+                    current.virality_label === 'Exploding' ? 'bg-error' :
+                    current.virality_label === 'Rising' ? 'bg-primary' : 'bg-outline/30'
+                  }`}
+                  style={{ width: `${current.virality_score}%` }}
+                />
+              </div>
+              {current.virality_label === 'Exploding' && (
+                <a href="https://cybercrime.gov.in" target="_blank" rel="noopener noreferrer"
+                  className="flex items-center gap-1 text-[10px] font-bold text-error bg-error/10 border border-error/20 px-3 py-1.5 rounded-lg hover:bg-error/20 transition-colors">
+                  <span className="material-symbols-outlined text-sm">security</span>
+                  Report to Cybercrime
+                </a>
+              )}
+              <button
+                onClick={() => {
+                  const shareText = `FactLens Verdict: "${current.claim.slice(0,100)}…" → ${current.verdict} (${score}% confidence)`
+                  if (navigator.share) {
+                    navigator.share({ title: 'FactLens Verdict', text: shareText, url: window.location.href })
+                  } else {
+                    navigator.clipboard?.writeText(shareText)
+                  }
+                }}
+                className="ml-auto flex items-center gap-1 text-xs font-bold text-outline hover:text-on-surface px-3 py-1.5 hover:bg-surface-container-high rounded-lg transition-colors"
+              >
+                <span className="material-symbols-outlined text-sm">share</span> Share
+              </button>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 md:gap-8 items-start">
 
             {/* ── LEFT: ANALYSIS & VERDICT ─────────────────────────────── */}
-            <div className="lg:col-span-7 space-y-8">
+            <div className="lg:col-span-7 space-y-6 md:space-y-8">
 
               {/* Subject Claim */}
-              <div className="bg-surface-container-low p-8 rounded-xl space-y-4">
+              <div className="bg-surface-container-low p-5 md:p-8 rounded-xl space-y-4">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="bg-primary-fixed text-on-primary-fixed px-3 py-1 rounded-full text-xs font-bold tracking-widest uppercase">
                     Subject Claim

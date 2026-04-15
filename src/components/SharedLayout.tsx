@@ -1,10 +1,17 @@
 import { type ReactNode, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useLocation } from 'react-router-dom'
 
 export type ActivePage =
   | 'dashboard' | 'live-radar' | 'history' | 'analytics' | 'settings' | 'verdict'
 
 const NAV_ITEMS = [
+  { id: 'dashboard',  label: 'Home',     icon: 'home',    path: '/'          },
+  { id: 'live-radar', label: 'Radar',    icon: 'radar',   path: '/live-radar'},
+  { id: 'history',    label: 'History',  icon: 'history', path: '/history'   },
+  { id: 'settings',   label: 'Settings', icon: 'settings',path: '/settings'  },
+] as const
+
+const SIDEBAR_ITEMS = [
   { id: 'dashboard',  label: 'Dashboard',  icon: 'dashboard',  path: '/'          },
   { id: 'live-radar', label: 'Live Radar', icon: 'radar',       path: '/live-radar'},
   { id: 'history',    label: 'History',    icon: 'history',     path: '/history'   },
@@ -27,27 +34,35 @@ const NOTIFS = [
 ]
 
 export default function SharedLayout({ activePage, children, mainClassName = 'p-8' }: SharedLayoutProps) {
-  const navigate = useNavigate()
+  const navigate  = useNavigate()
+  const location  = useLocation()
   const [notifOpen, setNotifOpen] = useState(false)
   const [helpOpen,  setHelpOpen]  = useState(false)
 
   const active = (id: string) =>
     activePage === id || (activePage === 'verdict' && id === 'live-radar')
 
-  const topItems = NAV_ITEMS.filter(i => i.id !== 'settings')
+  const topItems = SIDEBAR_ITEMS.filter(i => i.id !== 'settings')
+
+  // For mobile bottom nav: determine active based on current path
+  const mobileActive = (path: string) => {
+    if (path === '/') return location.pathname === '/'
+    return location.pathname.startsWith(path)
+  }
 
   return (
     <div className="bg-surface text-on-surface min-h-screen font-body">
 
       {/* ── FIXED TOP NAV ──────────────────────────────────────────── */}
-      <nav className="fixed top-0 w-full z-50 bg-slate-50/90 backdrop-blur-xl h-16 flex items-center justify-between px-6 border-b border-slate-200/60 shadow-sm">
-        <div className="flex items-center gap-8">
+      <nav className="fixed top-0 w-full z-50 bg-slate-50/90 backdrop-blur-xl h-16 flex items-center justify-between px-4 md:px-6 border-b border-slate-200/60 shadow-sm">
+        <div className="flex items-center gap-4 md:gap-8">
           <button
             onClick={() => navigate('/')}
-            className="flex items-center gap-2 text-xl font-extrabold tracking-tighter text-cyan-950 font-headline hover:opacity-80 transition-opacity"
+            className="flex items-center gap-2 text-lg md:text-xl font-extrabold tracking-tighter text-cyan-950 font-headline hover:opacity-80 transition-opacity"
           >
             <span className="material-symbols-outlined text-primary" style={{ fontVariationSettings: "'FILL' 1" }}>search_check</span>
-            Fact Lens
+            <span className="hidden sm:inline">FactLens</span>
+            <span className="sm:hidden">FactLens</span>
           </button>
           <div className="hidden md:flex items-center gap-1">
             {topItems.map(item => (
@@ -68,7 +83,7 @@ export default function SharedLayout({ activePage, children, mainClassName = 'p-
         </div>
 
         {/* Right icons */}
-        <div className="flex items-center gap-3 relative">
+        <div className="flex items-center gap-2 md:gap-3 relative">
           {/* Notification Bell */}
           <div className="relative">
             <button
@@ -76,11 +91,11 @@ export default function SharedLayout({ activePage, children, mainClassName = 'p-
               onClick={() => { setNotifOpen(o => !o); setHelpOpen(false) }}
               className="p-2 rounded-full hover:bg-slate-100 transition-colors relative"
             >
-              <span className="material-symbols-outlined text-slate-600">notifications</span>
+              <span className="material-symbols-outlined text-slate-600 text-[20px]">notifications</span>
               <span className="absolute top-1 right-1 w-2 h-2 bg-error rounded-full border border-white" />
             </button>
             {notifOpen && (
-              <div className="absolute right-0 top-12 w-80 bg-white rounded-2xl shadow-2xl border border-slate-200 z-50 overflow-hidden">
+              <div className="absolute right-0 top-12 w-72 md:w-80 bg-white rounded-2xl shadow-2xl border border-slate-200 z-50 overflow-hidden">
                 <div className="px-5 py-4 border-b border-slate-100 flex justify-between items-center">
                   <h3 className="font-bold text-sm text-on-surface">Notifications</h3>
                   <button onClick={() => setNotifOpen(false)} className="text-outline hover:text-on-surface">
@@ -105,8 +120,8 @@ export default function SharedLayout({ activePage, children, mainClassName = 'p-
             )}
           </div>
 
-          {/* Help / Info */}
-          <div className="relative">
+          {/* Help / Info — desktop only */}
+          <div className="relative hidden md:block">
             <button
               id="topnav-help"
               onClick={() => { setHelpOpen(o => !o); setNotifOpen(false) }}
@@ -117,7 +132,7 @@ export default function SharedLayout({ activePage, children, mainClassName = 'p-
             {helpOpen && (
               <div className="absolute right-0 top-12 w-80 bg-white rounded-2xl shadow-2xl border border-slate-200 z-50 overflow-hidden">
                 <div className="px-5 py-4 border-b border-slate-100 flex justify-between items-center">
-                  <h3 className="font-bold text-sm text-on-surface">About Fact Lens</h3>
+                  <h3 className="font-bold text-sm text-on-surface">About FactLens</h3>
                   <button onClick={() => setHelpOpen(false)} className="text-outline hover:text-on-surface">
                     <span className="material-symbols-outlined text-sm">close</span>
                   </button>
@@ -126,7 +141,7 @@ export default function SharedLayout({ activePage, children, mainClassName = 'p-
                   <div className="flex items-center gap-3">
                     <span className="material-symbols-outlined text-primary" style={{ fontVariationSettings: "'FILL' 1" }}>search_check</span>
                     <div>
-                      <p className="text-sm font-bold text-on-surface">Fact Lens</p>
+                      <p className="text-sm font-bold text-on-surface">FactLens</p>
                       <p className="text-xs text-outline">Version 2.0 · India Intelligence Node</p>
                     </div>
                   </div>
@@ -142,7 +157,7 @@ export default function SharedLayout({ activePage, children, mainClassName = 'p-
                 <div className="px-5 py-3 border-t border-slate-100">
                   <button
                     onClick={() => {
-                      const subject = encodeURIComponent('Error Report — Fact Lens')
+                      const subject = encodeURIComponent('Error Report — FactLens')
                       const body = encodeURIComponent('Page: \nError description: \nSteps to reproduce: ')
                       window.open(`mailto:support@factlens.in?subject=${subject}&body=${body}`)
                       setHelpOpen(false)
@@ -157,9 +172,9 @@ export default function SharedLayout({ activePage, children, mainClassName = 'p-
             )}
           </div>
 
-          <div className="h-8 w-8 rounded-full overflow-hidden border border-slate-200 cursor-pointer" onClick={() => navigate('/settings')}>
+          <div className="h-8 w-8 rounded-full overflow-hidden border border-slate-200 cursor-pointer flex-shrink-0" onClick={() => navigate('/settings')}>
             <img
-              alt="Editor Profile"
+              alt="Profile"
               className="w-full h-full object-cover"
               src="https://lh3.googleusercontent.com/aida-public/AB6AXuBj3Zses75GK-JTPQSXc26_6s3kDHzLMJ7LvYvcfjUBNptPVwwxXnSTUIfkBE5JikPJci43aKNh7S7jbOzPgp9lGTvZratB79NSKqU8toZvRxfYgLi9S33aKggq05HdXVQkTrt0KlDwBVLI8qPobF65Ohx64n6IhCs9cVmu9fhXm7nSAqQV_hmKq8YXJ7mdbJubmx_AWqWCP69WisCEGRSGGmC8pKQk3yLJUJjcnCR6uHxiPNTEaVqkSIupL13fR5dfqM9bBpM12ss"
             />
@@ -167,7 +182,7 @@ export default function SharedLayout({ activePage, children, mainClassName = 'p-
         </div>
       </nav>
 
-      {/* ── FIXED SIDEBAR ──────────────────────────────────────────── */}
+      {/* ── FIXED SIDEBAR (desktop only) ────────────────────────────── */}
       <aside className="hidden md:flex flex-col h-screen w-64 fixed left-0 top-0 pt-16 bg-slate-100 border-r border-slate-200 z-40">
         <div className="px-6 pt-6 pb-4">
           <h2 className="text-sm font-black text-cyan-900 uppercase tracking-widest font-headline">
@@ -179,7 +194,7 @@ export default function SharedLayout({ activePage, children, mainClassName = 'p-
         </div>
 
         <nav className="flex-1 flex flex-col gap-1 px-3">
-          {NAV_ITEMS.map(item => {
+          {SIDEBAR_ITEMS.map(item => {
             const isActive = active(item.id)
             return (
               <button
@@ -217,11 +232,38 @@ export default function SharedLayout({ activePage, children, mainClassName = 'p-
       </aside>
 
       {/* ── MAIN CONTENT ────────────────────────────────────────────── */}
-      <div className="md:ml-64 pt-16 min-h-screen">
+      <div className="md:ml-64 pt-16 min-h-screen pb-20 md:pb-0">
         <main className={mainClassName}>
           {children}
         </main>
       </div>
+
+      {/* ── MOBILE BOTTOM NAV (hidden on desktop) ───────────────────── */}
+      <nav className="md:hidden fixed bottom-0 left-0 w-full z-50 bg-white/90 backdrop-blur-2xl rounded-t-3xl shadow-[0_-4px_20px_rgba(0,0,0,0.08)] flex justify-around items-center px-2 pt-3 pb-6">
+        {NAV_ITEMS.map(item => {
+          const isActive = mobileActive(item.path) ||
+            (item.id === 'live-radar' && activePage === 'verdict')
+          return (
+            <button
+              key={item.id}
+              onClick={() => navigate(item.path)}
+              className={`flex flex-col items-center justify-center px-4 py-2 rounded-2xl transition-all duration-200 active:scale-90 ${
+                isActive
+                  ? 'bg-cyan-100/70 text-cyan-900'
+                  : 'text-slate-400 hover:text-cyan-700'
+              }`}
+            >
+              <span
+                className="material-symbols-outlined text-[22px]"
+                style={isActive ? { fontVariationSettings: "'FILL' 1" } : undefined}
+              >
+                {item.icon}
+              </span>
+              <span className="text-[10px] font-bold tracking-wide uppercase mt-0.5">{item.label}</span>
+            </button>
+          )
+        })}
+      </nav>
 
       {/* Backdrop to close popups */}
       {(notifOpen || helpOpen) && (

@@ -22,7 +22,10 @@ export interface VerificationEntry {
   category: string
   source: string
   timestamp: string
+  virality_score?: number       // 0-100 virality score
+  virality_label?: 'Normal' | 'Rising' | 'Exploding'
 }
+
 
 interface VerifyContextType {
   current: VerificationEntry | null

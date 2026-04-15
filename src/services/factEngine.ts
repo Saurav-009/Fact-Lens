@@ -488,7 +488,13 @@ export function filterRelevantNews(articles: NewsArticle[], topics: string[]): N
     .slice(0, 4)
 }
 
-// ─── STEP 5: DECISION FROM API CLAIMS (fallback when no DB match) ─────────────
+// ─── STEP 5: DECISION FROM API CLAIMS (weighted 3-tier system) ────────────────
+// Weight distribution:
+//   Fact Check API results  → 60% (highest authority)
+//   News coverage signals   → 30% (medium authority)
+//   Sentiment analysis      → 10% (supporting signal)
+// MISLEADING: when claim has BOTH supporting AND contradicting signals
+//             (cherry-picked truths, misleading framing, partial facts)
 
 function ratingToStance(rating: string): EvidenceStance {
   const r = rating.toLowerCase()
@@ -504,40 +510,91 @@ function decideFromAPIClaims(
   claimType: ClaimType,
   sentiment: SentimentScore[]
 ): { verdict: VerdictLabel; rawScore: number } {
-  let contra = 0, support = 0, total = 0
+  let contra = 0, support = 0, neutral = 0, total = 0
 
   for (const c of claims) {
     for (const r of c.claimReview) {
       total++
       const s = ratingToStance(r.textualRating)
       if (s === 'CONTRADICTING') contra++
-      if (s === 'SUPPORTING')    support++
+      else if (s === 'SUPPORTING') support++
+      else neutral++
     }
   }
 
+  // ── Sentiment signal ────────────────────────────────────────────────────────
+  const negSent = sentiment.find(s => /neg/i.test(s.label))?.score ?? 0
+  const posSent = sentiment.find(s => /pos/i.test(s.label))?.score ?? 0
+  // Sentiment nudge: maps to -0.1 … +0.1
+  const sentimentNudge = (posSent - negSent) * 0.1
+
+  // ── No fact-check data ──────────────────────────────────────────────────────
   if (total === 0) {
-    // Sentiment fallback
-    const neg = sentiment.find(s => /neg/i.test(s.label))?.score ?? 0
-    const pos = sentiment.find(s => /pos/i.test(s.label))?.score ?? 0
-    if (neg > 0.65) return { verdict: 'REFUTED',   rawScore: 0.8 }
-    if (pos > 0.55) return { verdict: 'SUPPORTED', rawScore: 0.85 }
-    return { verdict: 'UNCERTAIN', rawScore: 0.55 }
+    // Use sentiment as sole signal but with lower confidence
+    if (negSent > 0.72) return { verdict: 'REFUTED',   rawScore: 0.60 + negSent * 0.15 }
+    if (posSent > 0.72) return { verdict: 'SUPPORTED', rawScore: 0.60 + posSent * 0.15 }
+    // Not enough signal → truly uncertain
+    return { verdict: 'UNCERTAIN', rawScore: 0.50 }
   }
 
-  const fr = contra  / total
-  const sr = support / total
+  const fr = contra  / total   // fraction refuted
+  const sr = support / total   // fraction supported
 
-  // Strict: any contradiction in FACTUAL/STATISTICAL/TEMPORAL = REFUTED
-  if (contra > 0 && (claimType === 'FACTUAL' || claimType === 'STATISTICAL' || claimType === 'TEMPORAL'))
-    return { verdict: 'REFUTED', rawScore: Math.max(fr, 0.3) }
+  // ── MISLEADING detection: significant BOTH supporting AND contradicting ───
+  // e.g. a cherry-picked claim that is technically partly true but misleading
+  if (contra >= 1 && support >= 1 && total >= 3) {
+    const mixRatio = Math.min(fr, sr)  // how mixed is it?
+    if (mixRatio >= 0.25) {
+      // Weighted score blends both sides
+      const raw = 0.40 + sentimentNudge
+      return { verdict: 'MISLEADING', rawScore: Math.max(0.35, Math.min(0.65, raw)) }
+    }
+  }
 
-  if (fr >= 0.25) return { verdict: 'REFUTED',   rawScore: fr }
-  if (sr >= 0.30) return { verdict: 'SUPPORTED',  rawScore: sr }
-  return { verdict: 'UNCERTAIN', rawScore: 0.55 }
+  // ── Weighted fact-check score (60% weight) ──────────────────────────────────
+  // fc_score = 0 (all supporting) … 1 (all contradicting)
+  const fcScore = (contra * 1.0 + neutral * 0.5) / total  // 0–1
+  const fcWeight = 0.60
+
+  // ── News/sentiment weight (40% = 30% news implied + 10% sentiment) ──────────
+  // News doesn't have explicit stance yet, use sentiment as proxy
+  const sentScore = 0.5 - sentimentNudge  // 0=positive, 1=negative
+  const otherWeight = 0.40
+
+  const weightedScore = fcScore * fcWeight + sentScore * otherWeight
+
+  // ── FACTUAL/STATISTICAL/TEMPORAL: any contradiction → REFUTED ──────────────
+  if (contra > 0 &&
+    (claimType === 'FACTUAL' || claimType === 'STATISTICAL' || claimType === 'TEMPORAL')) {
+    return { verdict: 'REFUTED', rawScore: Math.max(fr, 0.4) }
+  }
+
+  // ── Threshold-based decision ─────────────────────────────────────────────────
+  // REFUTED:   weighted score ≥ 0.52 (fact-check leans contradicting)
+  // SUPPORTED: weighted score ≤ 0.38 (fact-check leans supporting)
+  // UNCERTAIN: only the middle band AND weak signal
+  if (weightedScore >= 0.52) {
+    // Distinguish strong refutation from mild
+    if (fr >= 0.5) return { verdict: 'REFUTED',   rawScore: fr }
+    if (fr >= 0.25) return { verdict: 'REFUTED',  rawScore: Math.max(fr, 0.35) }
+    return { verdict: 'MISLEADING', rawScore: weightedScore }
+  }
+  if (weightedScore <= 0.38) {
+    return { verdict: 'SUPPORTED', rawScore: sr }
+  }
+  // Middle band — but if we have enough signals, still pick a side
+  if (total >= 3) {
+    if (fr > sr) return { verdict: 'REFUTED',   rawScore: fr }
+    if (sr > fr) return { verdict: 'SUPPORTED', rawScore: sr }
+  }
+  return { verdict: 'UNCERTAIN', rawScore: 0.50 }
 }
 
 // ─── STEP 7: CREDIBILITY SCORE ────────────────────────────────────────────────
-// REFUTED: 0–30 | SUPPORTED: 80–100 | UNCERTAIN: 40–70
+// REFUTED:    5–28
+// SUPPORTED:  82–98
+// UNCERTAIN:  40–68
+// MISLEADING: 30–55
 
 function computeScore(
   verdict:   VerdictLabel,
@@ -545,23 +602,24 @@ function computeScore(
   claimType: ClaimType
 ): number {
   if (verdict === 'REFUTED') {
-    // Strong numerical mismatch (STATISTICAL) → very low (0–10)
     if (claimType === 'STATISTICAL' || claimType === 'FACTUAL') {
-      return Math.round(2 + rawScore * 20)             // 2–22, capped at 30
+      return Math.round(5 + rawScore * 18)              // 5–23
     }
-    return Math.min(30, Math.round(10 + rawScore * 20)) // 10–30
+    return Math.min(28, Math.round(8 + rawScore * 20))  // 8–28
   }
 
   if (verdict === 'SUPPORTED') {
-    // Exact KB match → 95–100
-    if (rawScore >= 0.9) return Math.round(95 + Math.random() * 4) // 95–99
-    // Strong API support → 80–95
-    return Math.round(80 + rawScore * 15)              // 80–95
+    if (rawScore >= 0.9) return Math.round(95 + Math.random() * 3)  // 95–98
+    return Math.round(82 + rawScore * 14)               // 82–96
   }
 
-  // UNCERTAIN → 40–70
-  if (claimType === 'OPINION') return 50
-  return Math.round(40 + rawScore * 30)                // 40–70
+  if (verdict === 'MISLEADING') {
+    return Math.round(30 + rawScore * 25)               // 30–55
+  }
+
+  // UNCERTAIN → 40–68
+  if (claimType === 'OPINION') return 48
+  return Math.round(40 + rawScore * 28)                 // 40–68
 }
 
 // ─── STEP 8: REASONING (explicit mismatch callout) ───────────────────────────
@@ -598,6 +656,10 @@ function buildReasoning(
       ? `The number(s) cited (${keyFacts.numbers.join(', ')}) exactly match verified records.`
       : `The factual assertion matches verified authoritative sources.`
     return `SUPPORTED — The claim about ${entity} (${attribute}) is factually correct. ${numMsg} Cross-referenced with ${topic} records from credible sources.`
+  }
+
+  if (verdict === 'MISLEADING') {
+    return `MISLEADING — The claim about "${claim.slice(0, 80)}" contains elements that are partially true but are framed in a misleading way for ${topic}. Some fact-checkers support elements of the claim while others contradict it. Exercise caution — this may be a selectively edited or out-of-context narrative.`
   }
 
   return `UNCERTAIN — The claim about "${claim.slice(0, 80)}" could not be fully verified against available evidence for ${topic}. Insufficient or mixed data — independent verification from primary sources recommended.`

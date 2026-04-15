@@ -34,9 +34,10 @@ const MAP_HOTSPOTS: MapHotspot[] = [
 const PLATFORM_FILTERS = ['All Platforms', 'X (Twitter)', 'WhatsApp', 'Instagram', 'Telegram', 'Web Portal']
 
 const VERDICT_STYLE = {
-  REFUTED:   { cls: 'bg-error text-on-error',         icon: 'cancel' },
-  SUPPORTED: { cls: 'bg-tertiary text-on-tertiary',   icon: 'check_circle' },
+  REFUTED:   { cls: 'bg-error text-on-error',                       icon: 'cancel' },
+  SUPPORTED: { cls: 'bg-tertiary text-on-tertiary',                  icon: 'check_circle' },
   UNCERTAIN: { cls: 'bg-secondary-fixed-dim text-on-secondary-fixed', icon: 'help' },
+  MISLEADING:{ cls: 'bg-amber-500 text-white',                       icon: 'warning' },
 }
 
 // Returns a deterministic number 0–9999 from text (used as impressions value)
@@ -180,7 +181,205 @@ export default function LiveRadar() {
   return (
     <SharedLayout activePage="live-radar" mainClassName="p-0">
       <>
-        <div className="flex flex-col" style={{ height: 'calc(100vh - 64px)' }}>
+        {/* ══════════════════════════════════════════════════════
+            MOBILE LAYOUT  (< md breakpoint)
+            Full-screen vertical feed matching Stitch "Viral Radar Feed" design
+        ══════════════════════════════════════════════════════ */}
+        <div className="block md:hidden min-h-screen bg-surface">
+
+          {/* Mobile hero header */}
+          <div className="px-4 pt-4 pb-3 bg-surface-container-low border-b border-slate-200/50">
+            <div className="flex items-center justify-between mb-3">
+              <div>
+                <h1 className="text-xl font-extrabold text-primary tracking-tight font-headline">
+                  India Mis-info Radar
+                </h1>
+                <div className="flex items-center gap-2 mt-1">
+                  <span className="relative flex h-2 w-2">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-error opacity-75" />
+                    <span className="relative inline-flex rounded-full h-2 w-2 bg-error" />
+                  </span>
+                  <span className="text-[10px] font-bold text-error uppercase tracking-widest">LIVE · India Only</span>
+                </div>
+              </div>
+              <button
+                onClick={handleRefresh}
+                disabled={loadingFeed}
+                className="flex items-center gap-1 text-xs font-bold text-primary border border-primary/30 px-3 py-2 rounded-xl hover:bg-primary/5 disabled:opacity-50"
+              >
+                <span className={`material-symbols-outlined text-sm ${loadingFeed ? 'animate-spin' : ''}`}>refresh</span>
+                Refresh
+              </button>
+            </div>
+
+            {/* Live stats strip */}
+            <div className="grid grid-cols-3 gap-2 mb-3">
+              {[
+                { label: 'Active Nodes', value: '248', icon: 'hub' },
+                { label: 'Claims/Min', value: '12.4', icon: 'speed' },
+                { label: 'Hotspots', value: String(refutedCount + 3), icon: 'location_on', red: true },
+              ].map(s => (
+                <div key={s.label} className="bg-surface-container-lowest rounded-2xl px-3 py-2.5 text-center border border-outline-variant/10">
+                  <span className={`material-symbols-outlined text-sm ${s.red ? 'text-error' : 'text-primary'}`}>{s.icon}</span>
+                  <p className={`text-base font-black font-headline ${s.red ? 'text-error' : 'text-on-surface'}`}>{s.value}</p>
+                  <p className="text-[9px] text-on-surface-variant uppercase font-semibold tracking-wide">{s.label}</p>
+                </div>
+              ))}
+            </div>
+
+            {/* IST clock */}
+            <div className="flex items-center gap-2 px-1">
+              <span className="material-symbols-outlined text-xs text-outline">schedule</span>
+              <span className="text-xs font-bold text-outline tabular-nums">
+                IST {now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
+              </span>
+            </div>
+          </div>
+
+          {/* Platform filter chips */}
+          <div className="px-4 py-3 flex gap-2 overflow-x-auto no-scrollbar border-b border-slate-100">
+            {PLATFORM_FILTERS.map(p => (
+              <button
+                key={p}
+                onClick={() => setPlatform(p)}
+                className={`px-3 py-1.5 text-[11px] font-bold rounded-full whitespace-nowrap transition-all flex-shrink-0 ${
+                  platform === p
+                    ? 'bg-primary text-white shadow-sm'
+                    : 'bg-surface-container-high text-on-surface-variant'
+                }`}
+              >
+                {p}
+              </button>
+            ))}
+          </div>
+
+          {/* Quick verify search bar */}
+          <div className="px-4 py-3">
+            <div className="relative">
+              <span className="material-symbols-outlined absolute left-4 top-1/2 -translate-y-1/2 text-outline text-sm">radar</span>
+              <input
+                className="w-full pl-11 pr-4 py-3 rounded-2xl bg-surface-container-lowest border border-outline-variant/15 text-on-surface text-sm placeholder:text-outline/60 focus:ring-2 focus:ring-primary/30 outline-none"
+                placeholder="Scan a specific claim or URL…"
+                type="text"
+                onKeyDown={e => e.key === 'Enter' && navigate('/')}
+              />
+            </div>
+          </div>
+
+          {/* Feed */}
+          <div className="px-4 pb-32">
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="text-sm font-bold text-on-surface font-headline">Live Verification Feed</h2>
+              <span className="text-[10px] text-on-surface-variant font-semibold uppercase tracking-widest">↓ By Impressions</span>
+            </div>
+
+            {loadingFeed ? (
+              <div className="space-y-3">
+                {[1,2,3,4].map(i => <div key={i} className="h-28 bg-surface-container-low rounded-2xl animate-pulse" />)}
+              </div>
+            ) : filteredCards.length === 0 ? (
+              <div className="text-center py-16 text-on-surface-variant">
+                <span className="material-symbols-outlined text-4xl mb-2 block">filter_list_off</span>
+                <p className="text-sm font-semibold">No events for this platform.</p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {filteredCards.slice(0, 10).map((card, i) => {
+                  const vs = VERDICT_STYLE[card.verdict] ?? VERDICT_STYLE.UNCERTAIN
+                  const showCybercrime = card.verdict === 'REFUTED' && card.viralScore > 75
+                  const isFeatured = i === 0
+
+                  return (
+                    <div
+                      key={i}
+                      className={`bg-surface-container-lowest rounded-2xl overflow-hidden border transition-all active:scale-[0.99] ${
+                        showCybercrime ? 'border-error/30' : isFeatured ? 'border-primary/20 shadow-md' : 'border-outline-variant/10 shadow-sm'
+                      }`}
+                    >
+                      {/* Featured badge on #1 */}
+                      {isFeatured && (
+                        <div className="bg-gradient-to-r from-primary to-primary-container px-4 py-1.5 flex items-center gap-2">
+                          <span className="relative flex h-2 w-2">
+                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-75" />
+                            <span className="relative inline-flex rounded-full h-2 w-2 bg-white" />
+                          </span>
+                          <span className="text-[10px] font-black text-white uppercase tracking-widest">Critical Analysis In Progress</span>
+                        </div>
+                      )}
+
+                      <div className="p-4">
+                        {/* Top: rank + platform + verdict */}
+                        <div className="flex items-center justify-between mb-2">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[10px] font-black text-outline bg-surface-container rounded-full w-5 h-5 flex items-center justify-center flex-shrink-0">
+                              {i + 1}
+                            </span>
+                            <span className="text-[10px] font-bold text-on-surface-variant truncate max-w-[120px]">
+                              {card.platform} · {card.publisher}
+                            </span>
+                          </div>
+                          <span className={`${vs.cls} px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest flex items-center gap-1 flex-shrink-0`}>
+                            <span className="material-symbols-outlined text-[10px]" style={{ fontVariationSettings: "'FILL' 1" }}>{vs.icon}</span>
+                            {card.verdict}
+                          </span>
+                        </div>
+
+                        {/* Headline */}
+                        <h3 className="text-sm font-bold leading-snug mb-3 font-headline line-clamp-3 text-on-surface">
+                          {card.headline}
+                        </h3>
+
+                        {/* Stats row */}
+                        <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+                          <div className="flex gap-4">
+                            <div>
+                              <p className="text-[9px] text-on-surface-variant uppercase font-semibold">Impressions</p>
+                              <p className="text-sm font-bold text-primary">{card.impressions}</p>
+                            </div>
+                            <div>
+                              <p className="text-[9px] text-on-surface-variant uppercase font-semibold">Viral Score</p>
+                              <p className={`text-sm font-bold ${card.viralScore > 70 ? 'text-error' : 'text-primary'}`}>{card.viralScore}%</p>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-col items-end gap-1.5">
+                            {showCybercrime && (
+                              <a
+                                href="https://cybercrime.gov.in"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={e => e.stopPropagation()}
+                                className="flex items-center gap-1 text-[9px] font-bold text-error bg-error/10 border border-error/20 px-2 py-1 rounded-lg"
+                              >
+                                <span className="material-symbols-outlined text-[10px]" style={{ fontVariationSettings: "'FILL' 1" }}>security</span>
+                                Report
+                              </a>
+                            )}
+                            <button
+                              disabled={isLoading && verifyingIdx === i}
+                              onClick={() => handleVerifyClaim(card, i)}
+                              className="text-[11px] font-bold text-primary border border-primary/30 px-3 py-1.5 rounded-xl hover:bg-primary/5 transition-colors flex items-center gap-1 disabled:opacity-60"
+                            >
+                              {isLoading && verifyingIdx === i
+                                ? <><span className="material-symbols-outlined text-xs animate-spin">sync</span>…</>
+                                : <>Verify <span className="material-symbols-outlined text-xs">arrow_forward</span></>}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* ══════════════════════════════════════════════════════
+            DESKTOP LAYOUT  (≥ md breakpoint)
+            Original map + right panel split
+        ══════════════════════════════════════════════════════ */}
+        <div className="hidden md:flex flex-col" style={{ height: 'calc(100vh - 64px)' }}>
 
           {/* Filters Row */}
           <div className="px-6 py-4 bg-surface-container-low flex items-center justify-between flex-shrink-0 border-b border-slate-200/50">
@@ -194,7 +393,6 @@ export default function LiveRadar() {
                 LIVE — India Only
               </div>
             </div>
-            {/* Platform filter tabs */}
             <div className="flex bg-surface-container-highest rounded-xl p-1 gap-0.5 overflow-x-auto">
               {PLATFORM_FILTERS.map(p => (
                 <button
@@ -215,17 +413,11 @@ export default function LiveRadar() {
 
             {/* LEFT: D3 India Map */}
             <div className="col-span-7 relative bg-[#0a1628] overflow-hidden">
-              {/* Dot-grid background */}
               <div
                 className="absolute inset-0 opacity-[0.05] pointer-events-none z-0"
                 style={{ backgroundImage: 'radial-gradient(circle, #ffffff 1px, transparent 1px)', backgroundSize: '28px 28px' }}
               />
-
-              {/* D3 India Map + geographic hotspot pins */}
               <IndiaMap hotspots={MAP_HOTSPOTS} />
-
-
-              {/* HUD bottom */}
               <div className="absolute bottom-5 left-5 right-5 flex justify-between items-end pointer-events-none">
                 <div className="bg-black/55 backdrop-blur-md p-4 rounded-2xl border border-white/10 text-white">
                   <div className="flex items-center gap-2 mb-2">
@@ -247,14 +439,12 @@ export default function LiveRadar() {
               </div>
             </div>
 
-            {/* RIGHT: Live Viral Events — sorted by Impressions */}
+            {/* RIGHT: Live Feed Panel */}
             <div className="col-span-5 bg-surface overflow-y-auto px-6 py-5">
               <div className="flex items-center justify-between mb-2">
                 <div>
                   <h2 className="text-lg font-bold text-on-surface font-headline">Live Viral Events</h2>
-                  <p className="text-[10px] text-on-surface-variant mt-0.5 uppercase tracking-widest font-semibold">
-                    ↓ Sorted by Impressions
-                  </p>
+                  <p className="text-[10px] text-on-surface-variant mt-0.5 uppercase tracking-widest font-semibold">↓ Sorted by Impressions</p>
                 </div>
                 <button
                   onClick={handleRefresh}
@@ -278,8 +468,7 @@ export default function LiveRadar() {
               ) : (
                 <div className="space-y-4 mt-3">
                   {filteredCards.slice(0, 8).map((card, i) => {
-                    const vs = VERDICT_STYLE[card.verdict]
-                    // Show cybercrime report button if REFUTED with high viral score (>75%)
+                    const vs = VERDICT_STYLE[card.verdict] ?? VERDICT_STYLE.UNCERTAIN
                     const showCybercrime = card.verdict === 'REFUTED' && card.viralScore > 75
                     return (
                       <div
@@ -288,15 +477,10 @@ export default function LiveRadar() {
                           showCybercrime ? 'border-error/30' : 'border-outline-variant/10'
                         }`}
                       >
-                        {/* Rank badge */}
                         <div className="flex justify-between items-start mb-3">
                           <div className="flex items-center gap-2">
-                            <span className="text-[10px] font-black text-outline bg-surface-container rounded-full w-5 h-5 flex items-center justify-center">
-                              {i + 1}
-                            </span>
-                            <span className="text-[10px] font-bold text-on-surface-variant uppercase tracking-wider">
-                              {card.platform} · {card.publisher}
-                            </span>
+                            <span className="text-[10px] font-black text-outline bg-surface-container rounded-full w-5 h-5 flex items-center justify-center">{i + 1}</span>
+                            <span className="text-[10px] font-bold text-on-surface-variant uppercase tracking-wider">{card.platform} · {card.publisher}</span>
                           </div>
                           <span className={`${vs.cls} px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest flex items-center gap-1`}>
                             <span className="material-symbols-outlined text-[10px]" style={{ fontVariationSettings: "'FILL' 1" }}>{vs.icon}</span>
@@ -316,15 +500,9 @@ export default function LiveRadar() {
                             </div>
                           </div>
                           <div className="flex flex-col items-end gap-1.5">
-                            {/* Report to Cybercrime — only for high-confidence refuted */}
                             {showCybercrime && (
-                              <a
-                                href="https://cybercrime.gov.in"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={e => e.stopPropagation()}
-                                className="flex items-center gap-1 text-[9px] font-bold text-error bg-error/10 border border-error/20 px-2 py-1 rounded-lg hover:bg-error/20 transition-colors"
-                              >
+                              <a href="https://cybercrime.gov.in" target="_blank" rel="noopener noreferrer" onClick={e => e.stopPropagation()}
+                                className="flex items-center gap-1 text-[9px] font-bold text-error bg-error/10 border border-error/20 px-2 py-1 rounded-lg hover:bg-error/20 transition-colors">
                                 <span className="material-symbols-outlined text-[10px]" style={{ fontVariationSettings: "'FILL' 1" }}>security</span>
                                 Report Cybercrime
                               </a>
@@ -346,33 +524,10 @@ export default function LiveRadar() {
                 </div>
               )}
             </div>
-
           </div>
         </div>
-
-        {/* Floating Copilot */}
-        {copilotOpen && (
-          <div className="fixed bottom-8 right-8 z-50">
-            <div className="bg-primary text-white p-6 rounded-3xl shadow-2xl w-72 border border-white/20">
-              <div className="flex items-center justify-between mb-4">
-                <div className="flex items-center gap-3">
-                  <span className="material-symbols-outlined text-primary-fixed" style={{ fontVariationSettings: "'FILL' 1" }}>auto_awesome</span>
-                  <span className="text-xs font-bold tracking-widest uppercase">AI Copilot</span>
-                </div>
-                <button className="text-white/60 hover:text-white" onClick={() => setCopilotOpen(false)}>
-                  <span className="material-symbols-outlined text-sm">close</span>
-                </button>
-              </div>
-              <p className="text-sm leading-relaxed font-medium">
-                Detected <span className="text-primary-fixed font-bold">{refutedCount + 3} high-velocity</span> misinformation clusters in India. Health and AI deepfakes dominating WhatsApp and Telegram. Estimated spread: <span className="text-primary-fixed font-bold">~18 min.</span>
-              </p>
-              <button className="mt-4 w-full bg-white/10 hover:bg-white/20 text-white py-2 rounded-xl text-xs font-bold transition-all border border-white/10" onClick={() => navigate('/')}>
-                Run Verification →
-              </button>
-            </div>
-          </div>
-        )}
       </>
     </SharedLayout>
   )
 }
+

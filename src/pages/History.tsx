@@ -64,15 +64,15 @@ export default function History() {
   }
 
   return (
-    <SharedLayout activePage="history" mainClassName="pt-8 px-8 lg:px-12 pb-12">
+    <SharedLayout activePage="history" mainClassName="pt-6 px-4 md:px-8 lg:px-12 pb-12">
       {/* Header */}
-      <header className="mb-10">
-        <div className="flex flex-col sm:flex-row sm:justify-between sm:items-start gap-4">
+      <header className="mb-6 md:mb-10">
+        <div className="flex flex-col sm:flex-row sm:justify-between sm:items-start gap-3 md:gap-4">
           <div className="min-w-0">
-            <h1 className="text-4xl font-extrabold text-on-surface tracking-tight mb-2 leading-tight">
-              Verification History
+            <h1 className="text-3xl md:text-4xl font-extrabold text-primary tracking-tight mb-1 md:mb-2 leading-tight">
+              History
             </h1>
-            <p className="text-secondary font-body">An immutable record of truth-audits and viral claim investigations.</p>
+            <p className="text-on-surface-variant text-sm font-medium opacity-80">Archived evidence logs and viral claim verdicts.</p>
           </div>
           <button
             id="clear-history-btn"
@@ -80,7 +80,7 @@ export default function History() {
             className="flex-shrink-0 flex items-center gap-2 bg-error/10 text-error px-4 py-2.5 rounded-xl text-sm font-bold hover:bg-error/20 transition-colors self-start"
           >
             <span className="material-symbols-outlined text-lg">delete_sweep</span>
-            Clear History
+            Clear
           </button>
         </div>
       </header>
@@ -117,23 +117,39 @@ export default function History() {
       )}
 
       {/* Table card */}
-      <div className="bg-surface-container-low rounded-3xl p-6 shadow-sm">
-        {/* Search only */}
-        <div className="flex flex-col lg:flex-row gap-4 mb-8">
-          <div className="flex-1 relative">
+      <div className="bg-surface-container-low rounded-3xl p-4 md:p-6 shadow-sm">
+        {/* Search + filter chips */}
+        <div className="flex flex-col gap-3 mb-6 md:mb-8">
+          <div className="relative">
             <span className="material-symbols-outlined absolute left-4 top-1/2 -translate-y-1/2 text-outline">search</span>
             <input
               value={search}
               onChange={e => { setSearch(e.target.value); setPage(1) }}
-              className="w-full bg-surface-container-lowest border-none rounded-2xl py-3.5 pl-12 pr-4 text-on-surface focus:ring-2 focus:ring-primary/40 placeholder:text-outline/60 outline-none"
-              placeholder="Search claims, keywords, or sources..."
+              className="w-full bg-surface-container-lowest border border-outline-variant/15 rounded-xl py-3.5 pl-12 pr-4 text-on-surface focus:ring-2 focus:ring-primary/40 placeholder:text-outline/60 outline-none shadow-sm"
+              placeholder="Search archived claims..."
               type="text"
             />
           </div>
+          {/* Filter chips — mobile-friendly */}
+          <div className="flex gap-2 overflow-x-auto pb-1 no-scrollbar">
+            {['All', 'REFUTED', 'SUPPORTED', 'UNCERTAIN'].map(f => (
+              <button
+                key={f}
+                className={`flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap transition-all ${
+                  f === 'All'
+                    ? 'bg-primary text-white shadow-sm'
+                    : 'bg-surface-container-high text-on-surface hover:bg-surface-container-highest'
+                }`}
+              >
+                {f === 'All' && <span className="material-symbols-outlined text-[14px]">tune</span>}
+                {f}
+              </button>
+            ))}
+          </div>
         </div>
 
-        {/* Column headers */}
-        <div className="grid grid-cols-12 px-6 mb-4 text-xs tracking-widest text-outline uppercase font-semibold">
+        {/* Desktop: Column headers (hidden on mobile) */}
+        <div className="hidden md:grid grid-cols-12 px-6 mb-4 text-xs tracking-widest text-outline uppercase font-semibold">
           <div className="col-span-5">Claim Detail</div>
           <div className="col-span-2 text-center">Source</div>
           <div className="col-span-2 text-center">Verdict</div>
@@ -155,31 +171,60 @@ export default function History() {
               <div
                 key={entry.id}
                 onClick={() => handleRowClick(entry)}
-                className="grid grid-cols-12 items-center bg-surface-container-lowest p-6 rounded-2xl shadow-sm hover:-translate-y-0.5 transition-transform cursor-pointer border border-transparent hover:border-outline-variant/15"
+                className="cursor-pointer border border-outline-variant/10 hover:border-outline-variant/30 transition-all"
               >
-                <div className="col-span-5 pr-8">
-                  <h3 className="font-headline font-bold text-on-surface mb-1 line-clamp-2 text-sm">{entry.claim}</h3>
-                  <p className="text-xs text-secondary line-clamp-1">{entry.summary}</p>
-                </div>
-                <div className="col-span-2 flex justify-center">
-                  <div className="flex items-center gap-1.5 px-3 py-1.5 bg-surface-container rounded-full border border-outline-variant/10 text-xs font-semibold">
-                    {SOURCE_ICON[entry.source] ?? SOURCE_ICON['default']}
-                    <span>{entry.source}</span>
+                {/* ── Mobile card layout ── */}
+                <div className="md:hidden bg-surface-container-lowest p-5 rounded-xl shadow-sm active:scale-[0.99] transition-transform">
+                  <div className="flex justify-between items-start mb-3">
+                    <span className={`${VERDICT_STYLE[v]} px-3 py-1 rounded-full text-[10px] font-bold tracking-widest uppercase flex items-center gap-1`}>
+                      <span className="material-symbols-outlined text-xs" style={{ fontVariationSettings: "'FILL' 1" }}>
+                        {v === 'REFUTED' ? 'cancel' : v === 'SUPPORTED' ? 'verified' : 'help_center'}
+                      </span>
+                      {v}
+                    </span>
+                    <button
+                      onClick={e => { e.stopPropagation(); navigator.share?.({ text: entry.claim }) }}
+                      className="text-outline-variant hover:text-on-surface"
+                    >
+                      <span className="material-symbols-outlined text-lg">share</span>
+                    </button>
+                  </div>
+                  <h3 className="font-headline font-bold text-on-surface mb-3 leading-snug text-sm">{entry.claim}</h3>
+                  <div className="flex items-center justify-between pt-3 border-t border-surface-container">
+                    <div className="flex items-center gap-2">
+                      {SOURCE_ICON[entry.source] ?? SOURCE_ICON['default']}
+                      <span className="text-xs font-semibold text-on-surface-variant">{entry.source}</span>
+                    </div>
+                    <span className="text-[11px] font-medium text-outline">{fmtDate(entry.timestamp)}</span>
                   </div>
                 </div>
-                <div className="col-span-2 flex justify-center">
-                  <span className={`${VERDICT_STYLE[v]} px-4 py-1.5 rounded-full text-xs font-bold tracking-tight`}>{v}</span>
-                </div>
-                <div className="col-span-2 flex flex-col items-center gap-1">
-                  <div className="w-24 h-2 bg-surface-container rounded-full overflow-hidden">
-                    <div className={`h-full ${CONFIDENCE_COLOR[v]} rounded-full`} style={{ width: `${entry.confidence}%` }} />
+
+                {/* ── Desktop row layout ── */}
+                <div className="hidden md:grid grid-cols-12 items-center bg-surface-container-lowest p-6 rounded-2xl shadow-sm hover:-translate-y-0.5 transition-transform">
+                  <div className="col-span-5 pr-8">
+                    <h3 className="font-headline font-bold text-on-surface mb-1 line-clamp-2 text-sm">{entry.claim}</h3>
+                    <p className="text-xs text-secondary line-clamp-1">{entry.summary}</p>
                   </div>
-                  <span className={`text-[10px] font-bold ${v === 'REFUTED' ? 'text-error' : v === 'SUPPORTED' ? 'text-tertiary' : 'text-outline'}`}>
-                    {entry.confidence}% Confidence
-                  </span>
-                </div>
-                <div className="col-span-1 text-right">
-                  <span className="text-xs font-medium text-outline">{fmtDate(entry.timestamp)}</span>
+                  <div className="col-span-2 flex justify-center">
+                    <div className="flex items-center gap-1.5 px-3 py-1.5 bg-surface-container rounded-full border border-outline-variant/10 text-xs font-semibold">
+                      {SOURCE_ICON[entry.source] ?? SOURCE_ICON['default']}
+                      <span>{entry.source}</span>
+                    </div>
+                  </div>
+                  <div className="col-span-2 flex justify-center">
+                    <span className={`${VERDICT_STYLE[v]} px-4 py-1.5 rounded-full text-xs font-bold tracking-tight`}>{v}</span>
+                  </div>
+                  <div className="col-span-2 flex flex-col items-center gap-1">
+                    <div className="w-24 h-2 bg-surface-container rounded-full overflow-hidden">
+                      <div className={`h-full ${CONFIDENCE_COLOR[v]} rounded-full`} style={{ width: `${entry.confidence}%` }} />
+                    </div>
+                    <span className={`text-[10px] font-bold ${v === 'REFUTED' ? 'text-error' : v === 'SUPPORTED' ? 'text-tertiary' : 'text-outline'}`}>
+                      {entry.confidence}% Confidence
+                    </span>
+                  </div>
+                  <div className="col-span-1 text-right">
+                    <span className="text-xs font-medium text-outline">{fmtDate(entry.timestamp)}</span>
+                  </div>
                 </div>
               </div>
             )

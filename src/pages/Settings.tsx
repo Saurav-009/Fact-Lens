@@ -45,7 +45,7 @@ export default function Settings() {
   // Profile state — initialised from localStorage, persisted on save
   const [name,  setName]  = useState<string>(() => lsGet('vcr_profile_name',  'Your Name'))
   const [role,  setRole]  = useState<string>(() => lsGet('vcr_profile_role',  'Fact-Checker'))
-  const [email, setEmail] = useState<string>(() => lsGet('vcr_profile_email', 'you@viralclaimradar.in'))
+  const [email, setEmail] = useState<string>(() => lsGet('vcr_profile_email', 'you@factlens.in'))
   const [editingProfile, setEditingProfile] = useState(false)
   const [saveSuccess, setSaveSuccess] = useState(false)
 
@@ -53,7 +53,7 @@ export default function Settings() {
   useEffect(() => {
     const n = lsGet('vcr_profile_name',  'Your Name')
     const r = lsGet('vcr_profile_role',  'Fact-Checker')
-    const e = lsGet('vcr_profile_email', 'you@viralclaimradar.in')
+    const e = lsGet('vcr_profile_email', 'you@factlens.in')
     setName(n); setRole(r); setEmail(e)
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -360,17 +360,17 @@ export default function Settings() {
                   <h2 className="text-2xl font-bold text-on-surface font-headline">Developer Intelligence API</h2>
                 </div>
                 <p className="text-on-surface-variant mb-8 max-w-2xl text-sm leading-relaxed">
-                  Integrate Viral Claim Radar directly into your editorial CMS or monitoring tools. Access live veracity scores and metadata via our high-speed endpoint.
+                  Integrate FactLens directly into your editorial CMS or monitoring tools. Access live veracity scores and metadata via our high-speed endpoint.
                 </p>
                 <div className="space-y-4">
                   <div className="bg-surface p-4 rounded-lg border border-outline-variant/10">
                     <label className="block text-xs font-bold text-primary uppercase mb-2">Production API Key</label>
                     <div className="flex items-center gap-3">
                       <code className="flex-grow font-mono text-sm text-secondary bg-surface-container-low px-3 py-2 rounded border border-outline-variant/5">
-                        vcr_live_xxxxxxxxxxxxxxxxxx4b2z
+                        fl_live_xxxxxxxxxxxxxxxxxx4b2z
                       </code>
                       <button
-                        onClick={() => navigator.clipboard?.writeText('vcr_live_xxxxxxxxxxxxxxxxxx4b2z')}
+                        onClick={() => navigator.clipboard?.writeText('fl_live_xxxxxxxxxxxxxxxxxx4b2z')}
                         className="flex items-center gap-2 text-primary font-bold text-sm px-4 py-2 hover:bg-primary/5 rounded-lg transition-all"
                       >
                         <span className="material-symbols-outlined text-sm">content_copy</span>Copy

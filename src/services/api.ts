@@ -30,7 +30,7 @@ export interface NewsArticle {
 
 export interface SentimentScore { label: string; score: number }
 
-export type VerdictLabel = 'REFUTED' | 'SUPPORTED' | 'UNCERTAIN'
+export type VerdictLabel = 'REFUTED' | 'SUPPORTED' | 'UNCERTAIN' | 'MISLEADING'
 
 // ─── Input type detection ─────────────────────────────────────────────────────
 export type InputType = 'url' | 'image' | 'audio' | 'text'
