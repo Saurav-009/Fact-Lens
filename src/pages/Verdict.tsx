@@ -129,7 +129,7 @@ export default function Verdict() {
                   style={{ width: `${current.virality_score}%` }}
                 />
               </div>
-              {current.virality_label === 'Exploding' && (
+              {current.verdict === 'REFUTED' && (
                 <a href="https://cybercrime.gov.in" target="_blank" rel="noopener noreferrer"
                   className="flex items-center gap-1 text-[10px] font-bold text-error bg-error/10 border border-error/20 px-3 py-1.5 rounded-lg hover:bg-error/20 transition-colors">
                   <span className="material-symbols-outlined text-sm">security</span>
@@ -251,6 +251,18 @@ export default function Verdict() {
                         <p className="text-xs text-on-surface leading-relaxed">{current.key_fact}</p>
                       </div>
                     </div>
+                  )}
+                  {/* Cybercrime report for REFUTED claims */}
+                  {current.verdict === 'REFUTED' && (
+                    <a
+                      href="https://cybercrime.gov.in"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-2 w-fit px-4 py-2.5 bg-error/10 border border-error/20 text-error rounded-xl text-sm font-bold hover:bg-error/20 transition-colors"
+                    >
+                      <span className="material-symbols-outlined text-base">security</span>
+                      Report to Cybercrime (cybercrime.gov.in)
+                    </a>
                   )}
                   {!hasClaims && !(current.evidence_log?.length) && (
                     <div className="flex items-center gap-2 text-xs text-on-surface-variant bg-surface-container p-3 rounded-lg">

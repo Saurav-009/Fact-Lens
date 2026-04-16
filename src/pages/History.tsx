@@ -4,16 +4,29 @@ import { useVerify, type VerificationEntry } from '../context/VerifyContext'
 import SharedLayout from '../components/SharedLayout'
 import type { ReactNode } from 'react'
 
-type Verdict = 'REFUTED' | 'SUPPORTED' | 'UNCERTAIN'
+type Verdict = 'REFUTED' | 'SUPPORTED' | 'UNCERTAIN' | 'MISLEADING'
+type FilterOption = 'All' | Verdict
 
 const VERDICT_STYLE: Record<Verdict, string> = {
-  REFUTED:   'bg-error text-on-error',
-  SUPPORTED: 'bg-tertiary text-on-tertiary',
-  UNCERTAIN: 'bg-secondary-fixed-dim text-on-secondary-fixed',
+  REFUTED:    'bg-error text-on-error',
+  SUPPORTED:  'bg-tertiary text-on-tertiary',
+  UNCERTAIN:  'bg-secondary-fixed-dim text-on-secondary-fixed',
+  MISLEADING: 'bg-amber-500 text-white',
 }
 const CONFIDENCE_COLOR: Record<Verdict, string> = {
-  REFUTED: 'bg-error', SUPPORTED: 'bg-tertiary', UNCERTAIN: 'bg-outline',
+  REFUTED:    'bg-error',
+  SUPPORTED:  'bg-tertiary',
+  UNCERTAIN:  'bg-outline',
+  MISLEADING: 'bg-amber-500',
 }
+
+const FILTER_OPTIONS: { label: FilterOption; icon: string; activeClass: string }[] = [
+  { label: 'All',        icon: 'tune',         activeClass: 'bg-primary text-white shadow-sm' },
+  { label: 'REFUTED',   icon: 'cancel',        activeClass: 'bg-error text-on-error shadow-sm' },
+  { label: 'SUPPORTED', icon: 'check_circle',  activeClass: 'bg-tertiary text-on-tertiary shadow-sm' },
+  { label: 'MISLEADING',icon: 'warning',       activeClass: 'bg-amber-500 text-white shadow-sm' },
+  { label: 'UNCERTAIN', icon: 'help',          activeClass: 'bg-secondary text-on-secondary shadow-sm' },
+]
 
 const SOURCE_ICON: Record<string, ReactNode> = {
   'X.com':        <svg className="w-4 h-4 fill-current" viewBox="0 0 24 24"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>,
@@ -35,21 +48,28 @@ function fmtDate(iso: string) {
 export default function History() {
   const navigate = useNavigate()
   const { history, setCurrent, clearHistory } = useVerify()
-  const [search, setSearch] = useState('')
-  const [page, setPage] = useState(1)
+  const [search, setSearch]           = useState('')
+  const [activeFilter, setActiveFilter] = useState<FilterOption>('All')
+  const [page, setPage]               = useState(1)
   const [confirmClear, setConfirmClear] = useState(false)
   const PAGE_SIZE = 8
 
-  const filtered = !search
-    ? history
-    : history.filter(e =>
-        e.claim.toLowerCase().includes(search.toLowerCase()) ||
-        e.summary.toLowerCase().includes(search.toLowerCase()) ||
-        e.source.toLowerCase().includes(search.toLowerCase())
-      )
+  // Apply verdict filter first, then search
+  const filtered = history
+    .filter(e => activeFilter === 'All' || e.verdict === activeFilter)
+    .filter(e => !search || (
+      e.claim.toLowerCase().includes(search.toLowerCase()) ||
+      e.summary.toLowerCase().includes(search.toLowerCase()) ||
+      e.source.toLowerCase().includes(search.toLowerCase())
+    ))
 
   const paginated  = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
+
+  const handleFilterChange = (f: FilterOption) => {
+    setActiveFilter(f)
+    setPage(1)
+  }
 
   const handleRowClick = (entry: VerificationEntry) => {
     setCurrent(entry)
@@ -60,7 +80,17 @@ export default function History() {
     clearHistory()
     setConfirmClear(false)
     setSearch('')
+    setActiveFilter('All')
     setPage(1)
+  }
+
+  // Counts per verdict for filter chip badges
+  const counts: Record<FilterOption, number> = {
+    All:        history.length,
+    REFUTED:    history.filter(e => e.verdict === 'REFUTED').length,
+    SUPPORTED:  history.filter(e => e.verdict === 'SUPPORTED').length,
+    MISLEADING: history.filter(e => e.verdict === 'MISLEADING').length,
+    UNCERTAIN:  history.filter(e => e.verdict === 'UNCERTAIN').length,
   }
 
   return (
@@ -130,22 +160,41 @@ export default function History() {
               type="text"
             />
           </div>
-          {/* Filter chips — mobile-friendly */}
+
+          {/* Filter chips — each actually filters the list */}
           <div className="flex gap-2 overflow-x-auto pb-1 no-scrollbar">
-            {['All', 'REFUTED', 'SUPPORTED', 'UNCERTAIN'].map(f => (
-              <button
-                key={f}
-                className={`flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap transition-all ${
-                  f === 'All'
-                    ? 'bg-primary text-white shadow-sm'
-                    : 'bg-surface-container-high text-on-surface hover:bg-surface-container-highest'
-                }`}
-              >
-                {f === 'All' && <span className="material-symbols-outlined text-[14px]">tune</span>}
-                {f}
-              </button>
-            ))}
+            {FILTER_OPTIONS.map(({ label, icon, activeClass }) => {
+              const isActive = activeFilter === label
+              const count = counts[label]
+              return (
+                <button
+                  key={label}
+                  onClick={() => handleFilterChange(label)}
+                  className={`flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold whitespace-nowrap transition-all ${
+                    isActive
+                      ? activeClass
+                      : 'bg-surface-container-high text-on-surface hover:bg-surface-container-highest'
+                  }`}
+                >
+                  <span className="material-symbols-outlined text-[14px]" style={{ fontVariationSettings: "'FILL' 1" }}>{icon}</span>
+                  {label}
+                  {count > 0 && (
+                    <span className={`rounded-full px-1.5 py-0.5 text-[9px] font-black ${isActive ? 'bg-white/20' : 'bg-outline/10 text-outline'}`}>
+                      {count}
+                    </span>
+                  )}
+                </button>
+              )
+            })}
           </div>
+
+          {/* Active filter indicator */}
+          {activeFilter !== 'All' && (
+            <p className="text-xs text-on-surface-variant font-medium">
+              Showing <span className="font-bold text-on-surface">{filtered.length}</span> {activeFilter.toLowerCase()} claim{filtered.length !== 1 ? 's' : ''}.{' '}
+              <button onClick={() => handleFilterChange('All')} className="text-primary font-bold hover:underline">Clear filter</button>
+            </p>
+          )}
         </div>
 
         {/* Desktop: Column headers (hidden on mobile) */}
@@ -162,11 +211,14 @@ export default function History() {
           {paginated.length === 0 ? (
             <div className="text-center py-16 text-on-surface-variant">
               <span className="material-symbols-outlined text-5xl mb-3 block">search_off</span>
-              <p className="font-semibold">{search ? 'No results match your search.' : 'No verification history yet.'}</p>
-              {!search && <button onClick={() => navigate('/')} className="mt-4 text-primary font-bold text-sm hover:underline">Verify your first claim →</button>}
+              <p className="font-semibold">{search || activeFilter !== 'All' ? 'No results match your filter.' : 'No verification history yet.'}</p>
+              {!search && activeFilter === 'All' && <button onClick={() => navigate('/')} className="mt-4 text-primary font-bold text-sm hover:underline">Verify your first claim →</button>}
+              {activeFilter !== 'All' && <button onClick={() => handleFilterChange('All')} className="mt-4 text-primary font-bold text-sm hover:underline">Show all history →</button>}
             </div>
           ) : paginated.map(entry => {
-            const v = entry.verdict as Verdict
+            const v = (entry.verdict ?? 'UNCERTAIN') as Verdict
+            const verdictStyle = VERDICT_STYLE[v] ?? VERDICT_STYLE['UNCERTAIN']
+            const confColor    = CONFIDENCE_COLOR[v] ?? CONFIDENCE_COLOR['UNCERTAIN']
             return (
               <div
                 key={entry.id}
@@ -176,9 +228,9 @@ export default function History() {
                 {/* ── Mobile card layout ── */}
                 <div className="md:hidden bg-surface-container-lowest p-5 rounded-xl shadow-sm active:scale-[0.99] transition-transform">
                   <div className="flex justify-between items-start mb-3">
-                    <span className={`${VERDICT_STYLE[v]} px-3 py-1 rounded-full text-[10px] font-bold tracking-widest uppercase flex items-center gap-1`}>
+                    <span className={`${verdictStyle} px-3 py-1 rounded-full text-[10px] font-bold tracking-widest uppercase flex items-center gap-1`}>
                       <span className="material-symbols-outlined text-xs" style={{ fontVariationSettings: "'FILL' 1" }}>
-                        {v === 'REFUTED' ? 'cancel' : v === 'SUPPORTED' ? 'verified' : 'help_center'}
+                        {v === 'REFUTED' ? 'cancel' : v === 'SUPPORTED' ? 'verified' : v === 'MISLEADING' ? 'warning' : 'help_center'}
                       </span>
                       {v}
                     </span>
@@ -197,6 +249,19 @@ export default function History() {
                     </div>
                     <span className="text-[11px] font-medium text-outline">{fmtDate(entry.timestamp)}</span>
                   </div>
+                  {/* Cybercrime link on mobile for REFUTED */}
+                  {v === 'REFUTED' && (
+                    <a
+                      href="https://cybercrime.gov.in"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={e => e.stopPropagation()}
+                      className="mt-3 flex items-center gap-1.5 text-[10px] font-bold text-error bg-error/10 px-3 py-2 rounded-lg hover:bg-error/20 transition-colors w-fit"
+                    >
+                      <span className="material-symbols-outlined text-[12px]">security</span>
+                      Report to Cybercrime
+                    </a>
+                  )}
                 </div>
 
                 {/* ── Desktop row layout ── */}
@@ -204,6 +269,19 @@ export default function History() {
                   <div className="col-span-5 pr-8">
                     <h3 className="font-headline font-bold text-on-surface mb-1 line-clamp-2 text-sm">{entry.claim}</h3>
                     <p className="text-xs text-secondary line-clamp-1">{entry.summary}</p>
+                    {/* Cybercrime link for REFUTED on desktop */}
+                    {v === 'REFUTED' && (
+                      <a
+                        href="https://cybercrime.gov.in"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={e => e.stopPropagation()}
+                        className="mt-1.5 inline-flex items-center gap-1 text-[9px] font-bold text-error bg-error/10 px-2 py-1 rounded-lg hover:bg-error/20 transition-colors"
+                      >
+                        <span className="material-symbols-outlined text-[10px]">security</span>
+                        Report to Cybercrime
+                      </a>
+                    )}
                   </div>
                   <div className="col-span-2 flex justify-center">
                     <div className="flex items-center gap-1.5 px-3 py-1.5 bg-surface-container rounded-full border border-outline-variant/10 text-xs font-semibold">
@@ -212,13 +290,13 @@ export default function History() {
                     </div>
                   </div>
                   <div className="col-span-2 flex justify-center">
-                    <span className={`${VERDICT_STYLE[v]} px-4 py-1.5 rounded-full text-xs font-bold tracking-tight`}>{v}</span>
+                    <span className={`${verdictStyle} px-4 py-1.5 rounded-full text-xs font-bold tracking-tight`}>{v}</span>
                   </div>
                   <div className="col-span-2 flex flex-col items-center gap-1">
                     <div className="w-24 h-2 bg-surface-container rounded-full overflow-hidden">
-                      <div className={`h-full ${CONFIDENCE_COLOR[v]} rounded-full`} style={{ width: `${entry.confidence}%` }} />
+                      <div className={`h-full ${confColor} rounded-full`} style={{ width: `${entry.confidence}%` }} />
                     </div>
-                    <span className={`text-[10px] font-bold ${v === 'REFUTED' ? 'text-error' : v === 'SUPPORTED' ? 'text-tertiary' : 'text-outline'}`}>
+                    <span className={`text-[10px] font-bold ${v === 'REFUTED' ? 'text-error' : v === 'SUPPORTED' ? 'text-tertiary' : v === 'MISLEADING' ? 'text-amber-500' : 'text-outline'}`}>
                       {entry.confidence}% Confidence
                     </span>
                   </div>

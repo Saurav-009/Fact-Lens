@@ -266,37 +266,58 @@ export default function Analytics() {
             </div>
           </div>
 
-          {/* Copilot Insight */}
-          <div className="col-span-12 lg:col-span-4 bg-primary text-white p-8 rounded-xl relative overflow-hidden">
-            <div className="absolute top-0 right-0 -mr-16 -mt-16 w-64 h-64 bg-primary-container rounded-full opacity-20 blur-3xl pointer-events-none"/>
-            <div className="relative z-10">
-              <div className="flex items-center gap-3 mb-6">
-                <div className="p-2 bg-primary-container/30 rounded-lg">
-                  <span className="material-symbols-outlined text-white" style={{ fontVariationSettings: "'FILL' 1" }}>auto_awesome</span>
-                </div>
-                <span className="text-xs font-bold uppercase tracking-widest text-primary-fixed">AI Copilot Insight</span>
+          {/* Insights Panel */}
+          <div className="col-span-12 lg:col-span-4 bg-surface-container-lowest p-8 rounded-xl border border-outline-variant/10 shadow-sm">
+            <div className="flex items-center gap-3 mb-6">
+              <div className="p-2 bg-primary/10 rounded-lg">
+                <span className="material-symbols-outlined text-primary" style={{ fontVariationSettings: "'FILL' 1" }}>insights</span>
               </div>
-              <h4 className="text-2xl font-bold mb-4 tracking-tight leading-tight font-headline">
-                Real-time Fact-Check Cross Reference
-              </h4>
-              <p className="text-primary-fixed text-sm leading-relaxed mb-6">
-                {refutedCount > 0
-                  ? `${refutedCount} refuted claims in this period — ${Math.round((refutedCount / Math.max(total,1)) * 100)}% mis-info rate. Primary vectors: AI Synthetic Media and Health Misinformation.`
-                  : 'No refuted claims in this period. System is operating with clean signal-to-noise ratio.'}
-              </p>
-              <ul className="space-y-3 mb-8">
+              <span className="text-sm font-bold uppercase tracking-widest text-primary">Insights</span>
+            </div>
+
+            <div className="space-y-5">
+              {/* Mis-info rate */}
+              <div className="bg-surface-container rounded-xl p-4">
+                <p className="text-[10px] font-bold text-outline uppercase tracking-widest mb-1">Mis-info Rate</p>
+                <p className="text-3xl font-black text-error">
+                  {total === 0 ? '—' : `${Math.round((refutedCount / Math.max(total, 1)) * 100)}%`}
+                </p>
+                <p className="text-xs text-on-surface-variant mt-1">
+                  {refutedCount > 0
+                    ? `${refutedCount} of ${total} claim${total !== 1 ? 's' : ''} refuted in this period`
+                    : total > 0 ? 'No refuted claims in this period — clean signal' : 'No data yet for this period'}
+                </p>
+              </div>
+
+              {/* Top category */}
+              {catStats.length > 0 && (
+                <div className="bg-surface-container rounded-xl p-4">
+                  <p className="text-[10px] font-bold text-outline uppercase tracking-widest mb-1">Top Mis-info Vector</p>
+                  <p className="text-base font-bold text-on-surface">{catStats[0].cat}</p>
+                  <p className="text-xs text-on-surface-variant">{catStats[0].count} case{catStats[0].count !== 1 ? 's' : ''} · {catStats[0].pct}% of total</p>
+                </div>
+              )}
+
+              {/* Detection method callouts */}
+              <div className="space-y-2">
                 {[
-                  'Real-time Google Fact Check cross-reference',
-                  'Sentiment bias detection via HuggingFace NLP',
-                  'India-centric source publisher weighting',
-                ].map(item => (
-                  <li key={item} className="flex items-center gap-3 text-sm">
-                    <span className="material-symbols-outlined text-tertiary-fixed text-xs">check_circle</span>{item}
-                  </li>
+                  { label: 'Google Fact Check', icon: 'fact_check', desc: 'Multi-pass cross-reference' },
+                  { label: 'HuggingFace NLP', icon: 'psychology', desc: 'Sentiment bias analysis' },
+                  { label: 'India-first coverage', icon: 'public', desc: 'PIB, FactCheck, BOOM sources' },
+                ].map(m => (
+                  <div key={m.label} className="flex items-center gap-3">
+                    <span className="material-symbols-outlined text-sm text-primary">{m.icon}</span>
+                    <div>
+                      <p className="text-xs font-bold text-on-surface">{m.label}</p>
+                      <p className="text-[10px] text-outline">{m.desc}</p>
+                    </div>
+                  </div>
                 ))}
-              </ul>
-              <button onClick={() => navigate('/history')} className="w-full bg-white text-primary py-3 rounded-xl font-bold hover:bg-primary-fixed transition-colors">
-                Deep Dive Analysis
+              </div>
+
+              <button onClick={() => navigate('/history')} className="w-full py-3 rounded-xl bg-primary/10 text-primary text-sm font-bold hover:bg-primary/20 transition-colors flex items-center justify-center gap-2">
+                <span className="material-symbols-outlined text-sm">history</span>
+                View Full History
               </button>
             </div>
           </div>

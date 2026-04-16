@@ -19,6 +19,7 @@ export interface MapHotspot {
 
 interface IndiaMapProps {
   hotspots: MapHotspot[]
+  onHotspotClick?: (hotspot: MapHotspot) => void
 }
 
 // Primary + fallback GeoJSON URLs for India states
@@ -37,7 +38,7 @@ async function loadGeoJSON(): Promise<FeatureCollection<Geometry, GeoJsonPropert
   throw new Error('Could not load India GeoJSON from any source')
 }
 
-export default function IndiaMap({ hotspots }: IndiaMapProps) {
+export default function IndiaMap({ hotspots, onHotspotClick }: IndiaMapProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const svgRef       = useRef<SVGSVGElement>(null)
 
@@ -139,6 +140,7 @@ export default function IndiaMap({ hotspots }: IndiaMapProps) {
           style={{ left: pin.x, top: pin.y, transform: 'translate(-50%, -50%)' }}
           onMouseEnter={() => setActivePin(i)}
           onMouseLeave={() => setActivePin(null)}
+          onClick={() => onHotspotClick?.(hotspots[i])}
         >
           {/* Ping ring */}
           <span
@@ -152,13 +154,19 @@ export default function IndiaMap({ hotspots }: IndiaMapProps) {
           />
           {/* Tooltip */}
           {activePin === i && (
-            <div className="absolute z-20 bottom-8 left-1/2 -translate-x-1/2 w-52 bg-white/95 backdrop-blur-sm p-3 rounded-xl shadow-2xl border border-slate-200 pointer-events-none whitespace-normal">
+            <div className="absolute z-20 bottom-8 left-1/2 -translate-x-1/2 w-56 bg-white/95 backdrop-blur-sm p-3 rounded-xl shadow-2xl border border-slate-200 whitespace-normal">
               <p className="text-[9px] font-black text-primary uppercase tracking-widest mb-1">
                 {hotspots[i]?.label}
               </p>
-              <p className="text-xs font-semibold text-on-surface leading-tight">
+              <p className="text-xs font-semibold text-on-surface leading-tight mb-2">
                 {hotspots[i]?.claim}
               </p>
+              {onHotspotClick && (
+                <p className="text-[10px] font-bold text-primary flex items-center gap-1">
+                  <span className="material-symbols-outlined text-[11px]">open_in_new</span>
+                  Click dot to search
+                </p>
+              )}
             </div>
           )}
         </div>

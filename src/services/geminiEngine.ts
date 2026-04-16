@@ -42,7 +42,7 @@ function formatNews(articles: NewsArticle[]): string {
   if (!articles.length) return 'None available.'
   return articles
     .slice(0, 5)
-    .map(a => `• ${a.source.name}: "${a.title.slice(0, 100)}"`)
+    .map(a => `• ${a.source.name}: "${a.title.slice(0, 100)}" [${a.publishedAt?.slice(0, 10) ?? 'n/a'}]`)
     .join('\n')
 }
 
@@ -101,7 +101,7 @@ EVIDENCE COLLECTED:
 Fact-check results (${claims.length} results from Google Fact Check API):
 ${fcText}
 
-News coverage (${news.length} articles from NewsAPI):
+News coverage (${news.length} articles from NewsAPI, prioritized by recency):
 ${newsText}
 
 Virality signal: ${virality.score}/100 — ${virality.label}
@@ -121,12 +121,13 @@ RULES (strictly follow):
    - Clear refutation/support: 75-95
    - Partial evidence: 50-74
    - No evidence: 25-49
+9. Prioritize RECENT news evidence over older articles
 
 Respond with ONLY valid JSON (no markdown, no explanation outside JSON):
 {
   "verdict": "SUPPORTED" | "REFUTED" | "MISLEADING" | "UNCERTAIN",
   "confidence": <integer 0-100>,
-  "explanation": "<2-3 sentences citing specific evidence, mention publisher names>",
+  "explanation": "<2-3 sentences citing specific evidence, mention publisher names and dates>",
   "key_fact": "<The single most important corrected or confirmed fact>",
   "risk_flag": <true | false>
 }`
@@ -137,13 +138,15 @@ Respond with ONLY valid JSON (no markdown, no explanation outside JSON):
  * Run Gemini as the final reasoning layer.
  * Returns null if: no API key, API fails, or response can't be parsed.
  * The caller must gracefully fall back to factEngine result on null.
+ * @param signal Optional AbortSignal to cancel the request
  */
 export async function geminiReason(
   claim: string,
   claims: FactCheckClaim[],
   news: NewsArticle[],
   virality: ViralityResult,
-  sentiment: SentimentScore[]
+  sentiment: SentimentScore[],
+  signal?: AbortSignal
 ): Promise<GeminiVerdict | null> {
   if (!GEMINI_KEY) {
     console.warn('[Gemini] VITE_GEMINI_API_KEY not set — skipping Gemini reasoning')
@@ -153,7 +156,9 @@ export async function geminiReason(
   const prompt = buildPrompt(claim, claims, news, virality, sentiment)
 
   const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), 15000) // 15s timeout
+  const timeout = setTimeout(() => controller.abort(), 10000) // 10s timeout (was 15s)
+  // Link to parent abort signal
+  signal?.addEventListener('abort', () => controller.abort())
 
   try {
     const res = await fetch(`${GEMINI_URL}?key=${GEMINI_KEY}`, {
@@ -200,7 +205,7 @@ export async function geminiReason(
   } catch (err) {
     clearTimeout(timeout)
     if ((err as Error).name === 'AbortError') {
-      console.warn('[Gemini] Timed out after 15s')
+      console.warn('[Gemini] Timed out or aborted')
     } else {
       console.warn('[Gemini] Network error:', err)
     }

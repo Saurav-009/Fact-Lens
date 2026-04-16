@@ -13,6 +13,9 @@ import type { VerificationEntry } from '../context/VerifyContext'
 import type { FactCheckClaim } from '../services/api'
 import SharedLayout from '../components/SharedLayout'
 
+// ─── In-memory result cache (DNR — Do Not Repeat) ─────────────────────────────
+const claimCache = new Map<string, VerificationEntry>()
+
 // Simple in-memory cache for OCR to avoid re-processing same file
 const ocrCache = new Map<string, string>()
 
@@ -26,6 +29,9 @@ const VERDICT_ICON = {
   REFUTED: 'cancel', SUPPORTED: 'check_circle', UNCERTAIN: 'help', MISLEADING: 'warning',
 }
 
+const SCAN_STEPS = ['Fact Check', 'Sentiment', 'News', 'Gemini'] as const
+type ScanStep = typeof SCAN_STEPS[number]
+
 function stableViralScore(text: string): number {
   let h = 0
   for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) | 0
@@ -33,7 +39,7 @@ function stableViralScore(text: string): number {
 }
 
 // ── Canvas-preprocessed OCR for much better accuracy ─────────────────────────
-// Steps: draw to canvas at 2x → grayscale → contrast boost → PNG blob → Tesseract
+// Steps: draw to canvas at 2.5x → grayscale → contrast boost → PNG blob → Tesseract
 async function preprocessImageForOCR(file: File): Promise<Blob> {
   return new Promise((resolve, reject) => {
     const img = new Image()
@@ -118,11 +124,49 @@ async function runOCR(file: File): Promise<string> {
   }
 }
 
-// ── Continuous Speech-to-text with live interim results ───────────────────────
-function useSpeechRecognition(onResult: (text: string, isFinal: boolean) => void) {
-  const recognitionRef = useRef<SpeechRecognition | null>(null)
+// ── Remove consecutive duplicate words (mobile STT artifact fix) ───────────────
+// Mobile WebKit re-fires old transcripts in continuous mode, causing word duplication.
+// This function removes adjacent repeated words/phrases.
+function deduplicateSpeech(text: string): string {
+  if (!text) return text
+
+  // Step 1: Split into words and remove CONSECUTIVE duplicates (case-insensitive)
+  const words = text.trim().split(/\s+/)
+  const deduped: string[] = []
+  for (let i = 0; i < words.length; i++) {
+    const curr = words[i].toLowerCase().replace(/[^a-z0-9]/g, '')
+    const prev = deduped.length > 0
+      ? deduped[deduped.length - 1].toLowerCase().replace(/[^a-z0-9]/g, '')
+      : ''
+    if (curr !== prev) {
+      deduped.push(words[i])
+    }
+  }
+
+  // Step 2: Also remove duplicate 2-word phrases (bigrams) — e.g. "is this is this"
+  const result: string[] = []
+  for (let i = 0; i < deduped.length; i++) {
+    if (i >= 2) {
+      const curr2 = `${deduped[i - 1]} ${deduped[i]}`.toLowerCase()
+      const prev2 = `${result[result.length - 2] ?? ''} ${result[result.length - 1] ?? ''}`.toLowerCase()
+      if (curr2 === prev2) continue
+    }
+    result.push(deduped[i])
+  }
+
+  return result.join(' ').trim()
+}
+
+// ── Speech Recognition hook — fixed for mobile WebKit duplicate word bug ───────
+// Root cause: mobile Chrome/Safari in continuous mode re-sends previous final
+// results when a new result arrives. Fix: track the last processed resultIndex.
+function useSpeechRecognition(onFinalResult: (text: string) => void) {
+  const recognitionRef   = useRef<SpeechRecognition | null>(null)
+  const lastIndexRef     = useRef<number>(0)   // tracks highest processed result index
+  const accumulatedRef   = useRef<string>('')  // running final transcript
   const [listening, setListening] = useState(false)
   const [supported, setSupported] = useState(true)
+  const [interimText, setInterimText] = useState('')
 
   useEffect(() => {
     const SpeechRecognitionApi =
@@ -135,39 +179,70 @@ function useSpeechRecognition(onResult: (text: string, isFinal: boolean) => void
       return
     }
     const rec = new SpeechRecognitionApi()
-    rec.continuous     = true   // keep recording until user stops
-    rec.interimResults = true   // stream partial results live
-    rec.lang           = 'en-IN'
+    rec.continuous      = true   // keep recording until user stops
+    rec.interimResults  = true   // stream partial results live
+    rec.lang            = 'en-IN'
     rec.maxAlternatives = 1
 
     rec.onresult = (e: SpeechRecognitionEvent) => {
-      let interim = ''
-      let final   = ''
-      for (let i = e.resultIndex; i < e.results.length; i++) {
-        const t = e.results[i][0].transcript
-        if (e.results[i].isFinal) final += t + ' '
-        else interim += t
+      let newFinalText = ''
+      let interimBuf   = ''
+
+      // KEY FIX: only process results from lastIndexRef onward
+      // This prevents re-processing old final results that mobile re-sends
+      for (let i = lastIndexRef.current; i < e.results.length; i++) {
+        const transcript = e.results[i][0].transcript
+        if (e.results[i].isFinal) {
+          newFinalText += transcript + ' '
+          lastIndexRef.current = i + 1  // advance pointer past this final result
+        } else {
+          interimBuf += transcript
+        }
       }
-      if (final)   onResult(final.trim(),   true)
-      if (interim) onResult(interim.trim(), false)
+
+      if (newFinalText) {
+        // Clean and deduplicate before appending
+        const cleaned = deduplicateSpeech(newFinalText.trim())
+        accumulatedRef.current = deduplicateSpeech(
+          (accumulatedRef.current + ' ' + cleaned).trim()
+        )
+        onFinalResult(accumulatedRef.current)
+      }
+
+      // Show live interim preview
+      setInterimText(interimBuf.trim())
     }
-    rec.onerror = () => setListening(false)
-    rec.onend   = () => setListening(false)
+
+    rec.onerror = (e) => {
+      // 'no-speech' is normal on mobile — don't show as error
+      if ((e as SpeechRecognitionErrorEvent).error !== 'no-speech') {
+        console.warn('[STT]', (e as SpeechRecognitionErrorEvent).error)
+      }
+      setListening(false)
+    }
+    rec.onend = () => setListening(false)
     recognitionRef.current = rec
-  }, [onResult])
+  }, [onFinalResult])
 
   const startListening = useCallback(() => {
     if (!recognitionRef.current || listening) return
+    // Reset state for new recording session
+    lastIndexRef.current   = 0
+    accumulatedRef.current = ''
+    setInterimText('')
     setListening(true)
-    recognitionRef.current.start()
+    try {
+      recognitionRef.current.start()
+    } catch { /* already started */ }
   }, [listening])
 
   const stopListening = useCallback(() => {
     recognitionRef.current?.stop()
     setListening(false)
+    setInterimText('')
   }, [])
 
-  return { listening, supported, startListening, stopListening }
+  return { listening, supported, startListening, stopListening, interimText }
 }
 
 export default function Dashboard() {
@@ -180,7 +255,9 @@ export default function Dashboard() {
   const [mediaFile, setMediaFile]       = useState<File | null>(null)
   const [mediaPreview, setMediaPreview] = useState<string | null>(null)
   const [ocrStatus, setOcrStatus]       = useState<'idle' | 'reading' | 'done' | 'error'>('idle')
-  const fileInputRef = useRef<HTMLInputElement>(null)
+  const [completedSteps, setCompletedSteps] = useState<ScanStep[]>([])
+  const fileInputRef    = useRef<HTMLInputElement>(null)
+  const abortCtrlRef    = useRef<AbortController | null>(null)
 
   useEffect(() => {
     setTrendLoad(true)
@@ -195,17 +272,18 @@ export default function Dashboard() {
   const total     = history.length
   const avgViral  = stableViralScore(trending.map(t => t.text).join(''))
 
-  const handleSpeechResult = useCallback((text: string, isFinal: boolean) => {
-    setClaimText(prev => {
-      if (isFinal) return prev ? `${prev} ${text}`.trim() : text
-      // For interim: replace last interim word (show live preview)
-      const base = prev.replace(/\[…[^\]]*\]$/, '').trim()
-      return base ? `${base} […${text}]` : `[…${text}]`
-    })
+  const handleSpeechResult = useCallback((finalText: string) => {
+    setClaimText(finalText)
   }, [])
 
-  const { listening, supported: sttSupported, startListening, stopListening } =
+  const { listening, supported: sttSupported, startListening, stopListening, interimText } =
     useSpeechRecognition(handleSpeechResult)
+
+  const handleStop = () => {
+    abortCtrlRef.current?.abort()
+    setLoading(false)
+    setCompletedSteps([])
+  }
 
   const handleFileSelect = async (file: File) => {
     setMediaFile(file)
@@ -236,23 +314,50 @@ export default function Dashboard() {
   const handleVerify = async () => {
     let text = claimText.trim().replace(/\[…[^\]]*\]$/, '').trim()
     if (!text && !mediaFile) return
+
+    // ── Check claim cache first (DNR) ────────────────────────────
+    const cacheKey = text.toLowerCase().slice(0, 200)
+    if (claimCache.has(cacheKey)) {
+      const cached = claimCache.get(cacheKey)!
+      // Refresh timestamp so it appears as a new verification
+      const refreshed = { ...cached, id: `vcr-${Date.now()}`, timestamp: new Date().toISOString() }
+      setCurrent(refreshed)
+      navigate('/verdict')
+      return
+    }
+
+    // ── Create abort controller for this scan ────────────────────
+    const ctrl = new AbortController()
+    abortCtrlRef.current = ctrl
+    setCompletedSteps([])
     setLoading(true)
+
     try {
       // URL mode: extract readable claim from the URL
       if (activeTab === 'url' && text && !text.startsWith('[')) {
-        const extracted = await extractClaimFromUrl(text)
+        const extracted = await extractClaimFromUrl(text, ctrl.signal)
         if (extracted && extracted !== text) text = extracted
       }
       if ((activeTab === 'image' || activeTab === 'audio') && mediaFile && !text) {
         text = `Media file verification: ${mediaFile.name}`
       }
 
-      // ── Step 1: collect all evidence in parallel ──────────────────
+      // ── Step 1+2+3: collect all evidence in parallel ──────────────
       const [fcRes, sentRes, newsRes] = await Promise.all([
-        factCheckQuery(text).catch(() => ({ claims: [] })),
-        analyzeSentiment(text).catch(() => []),
-        fetchRelatedNews(text).catch(() => []),
+        factCheckQuery(text, ctrl.signal)
+          .catch(() => ({ claims: [] }))
+          .then(r => { setCompletedSteps(p => [...p, 'Fact Check']); return r }),
+        analyzeSentiment(text, ctrl.signal)
+          .catch(() => [])
+          .then(r => { setCompletedSteps(p => [...p, 'Sentiment']); return r }),
+        fetchRelatedNews(text, ctrl.signal)
+          .catch(() => [])
+          .then(r => { setCompletedSteps(p => [...p, 'News']); return r }),
       ])
+
+      // Check if scan was aborted
+      if (ctrl.signal.aborted) return
+
       const claims = fcRes.claims ?? []
 
       // ── Step 2: Run local fact engine ─────────────────────────────
@@ -263,8 +368,12 @@ export default function Dashboard() {
       const virality = computeViralityScore(text, newsRes.length, claims.length, negativity)
 
       // ── Step 4: Gemini final reasoning (async, best-effort) ───────
-      // Only runs if VITE_GEMINI_API_KEY is set
-      const geminiResult = await geminiReason(text, claims, newsRes, virality, sentRes).catch(() => null)
+      const geminiResult = await geminiReason(text, claims, newsRes, virality, sentRes, ctrl.signal).catch(() => null)
+      if (!ctrl.signal.aborted) {
+        setCompletedSteps(p => [...p, 'Gemini'])
+      } else {
+        return
+      }
 
       // Merge: Gemini overrides verdict + confidence + reasoning if successful
       const finalVerdict    = geminiResult?.verdict    ?? structured.verdict
@@ -297,10 +406,15 @@ export default function Dashboard() {
         virality_score: virality.score,
         virality_label: virality.label,
       }
+
+      // ── Cache result ─────────────────────────────────────────────
+      claimCache.set(cacheKey, entry)
+
       setCurrent(entry)
       navigate('/verdict')
     } finally {
       setLoading(false)
+      setCompletedSteps([])
     }
   }
 
@@ -333,7 +447,7 @@ export default function Dashboard() {
               </div>
             </div>
 
-            {/* Mobile-friendly headline (matches Stitch design) */}
+            {/* Mobile-friendly headline */}
             <h1 className="text-3xl md:text-5xl font-extrabold font-headline tracking-tighter text-on-surface mb-2 md:mb-3 leading-tight">
               Verify the{' '}
               <span className="bg-gradient-to-r from-primary to-tertiary bg-clip-text text-transparent">Internet's Noise.</span>
@@ -405,7 +519,7 @@ export default function Dashboard() {
                       onChange={e => e.target.files?.[0] && handleFileSelect(e.target.files[0])}
                     />
                   </div>
-                  {/* Audio: Live microphone / extracted text */}
+                  {/* Audio: Live microphone */}
                   {activeTab === 'audio' && (
                     <div className="space-y-2">
                       {sttSupported ? (
@@ -418,25 +532,38 @@ export default function Dashboard() {
                           }`}
                         >
                           <span className="material-symbols-outlined text-lg">{listening ? 'stop' : 'mic'}</span>
-                          {listening ? 'Listening... tap to stop' : 'Tap to speak your claim'}
+                          {listening ? 'Listening… tap to stop' : 'Tap to speak your claim'}
                         </button>
                       ) : (
                         <p className="text-xs text-center text-outline">Live speech not supported in this browser. Use Chrome or Edge.</p>
                       )}
+
+                      {/* Live interim preview */}
+                      {listening && interimText && (
+                        <div className="bg-primary/5 border border-primary/20 rounded-xl px-3 py-2">
+                          <p className="text-[10px] text-primary font-bold uppercase mb-0.5">Listening…</p>
+                          <p className="text-xs text-on-surface-variant italic">{interimText}</p>
+                        </div>
+                      )}
+
+                      {/* Final transcript */}
                       {claimText && !claimText.startsWith('[') && (
-                        <div className="bg-surface-container rounded-xl p-3">
-                          <p className="text-xs text-outline uppercase font-bold mb-1">Transcription</p>
-                          <p className="text-sm text-on-surface">{claimText}</p>
+                        <div>
+                          <p className="text-xs text-outline uppercase font-bold mb-1 px-1">Transcription (edit if needed)</p>
+                          <textarea
+                            value={claimText}
+                            onChange={e => setClaimText(e.target.value)}
+                            rows={3}
+                            className="w-full bg-surface-container border-none focus:ring-2 focus:ring-primary/30 rounded-xl px-3 py-2 text-sm text-on-surface resize-none outline-none"
+                          />
                         </div>
                       )}
                     </div>
                   )}
-                  {/* Extracted text edit field */}
-                  {claimText && (activeTab === 'image' || activeTab === 'audio') && (
+                  {/* Extracted text edit field (image) */}
+                  {claimText && activeTab === 'image' && (
                     <div>
-                      <p className="text-xs text-outline uppercase font-bold mb-1 px-1">
-                        {activeTab === 'image' ? 'Extracted text (edit if needed)' : 'Transcription'}
-                      </p>
+                      <p className="text-xs text-outline uppercase font-bold mb-1 px-1">Extracted text (edit if needed)</p>
                       <textarea
                         value={claimText}
                         onChange={e => setClaimText(e.target.value)}
@@ -485,17 +612,57 @@ export default function Dashboard() {
                     <span className="material-symbols-outlined text-[18px]">mic</span>
                   </button>
                 </div>
-                <button
-                  id="verify-radar-btn"
-                  onClick={handleVerify}
-                  disabled={isLoading || (!claimText.trim() && !mediaFile) || ocrStatus === 'reading'}
-                  className="flex items-center gap-2 px-5 py-3 bg-gradient-to-br from-primary to-primary-container text-white rounded-xl shadow-lg hover:shadow-primary/20 transition-all active:scale-95 disabled:opacity-60 disabled:cursor-not-allowed"
-                >
-                  {isLoading
-                    ? <><span className="material-symbols-outlined text-sm animate-spin">sync</span><span className="text-sm font-bold uppercase tracking-widest">Scanning…</span></>
-                    : <><span className="text-sm font-bold uppercase tracking-widest">Run Radar</span><span className="material-symbols-outlined text-sm">arrow_forward</span></>}
-                </button>
+
+                <div className="flex items-center gap-2">
+                  {/* Stop button — visible during scan */}
+                  {isLoading && (
+                    <button
+                      id="stop-scan-btn"
+                      onClick={handleStop}
+                      className="flex items-center gap-1.5 px-4 py-2.5 bg-error/10 text-error rounded-xl text-sm font-bold hover:bg-error/20 transition-colors border border-error/20"
+                    >
+                      <span className="material-symbols-outlined text-[16px]">stop_circle</span>
+                      Stop
+                    </button>
+                  )}
+
+                  {/* Run Radar button */}
+                  <button
+                    id="verify-radar-btn"
+                    onClick={handleVerify}
+                    disabled={isLoading || (!claimText.trim() && !mediaFile) || ocrStatus === 'reading'}
+                    className="flex items-center gap-2 px-5 py-3 bg-gradient-to-br from-primary to-primary-container text-white rounded-xl shadow-lg hover:shadow-primary/20 transition-all active:scale-95 disabled:opacity-60 disabled:cursor-not-allowed"
+                  >
+                    {isLoading
+                      ? <><span className="material-symbols-outlined text-sm animate-spin">sync</span><span className="text-sm font-bold uppercase tracking-widest">Scanning…</span></>
+                      : <><span className="text-sm font-bold uppercase tracking-widest">Run Radar</span><span className="material-symbols-outlined text-sm">arrow_forward</span></>}
+                  </button>
+                </div>
               </div>
+
+              {/* Step progress bar — visible while scanning */}
+              {isLoading && (
+                <div className="px-3 pb-3">
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {SCAN_STEPS.map(step => {
+                      const done = completedSteps.includes(step)
+                      return (
+                        <span
+                          key={step}
+                          className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider transition-all ${
+                            done
+                              ? 'bg-tertiary/20 text-tertiary'
+                              : 'bg-surface-container animate-pulse text-outline'
+                          }`}
+                        >
+                          {done && <span className="mr-0.5">✓</span>}
+                          {step}
+                        </span>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </section>
@@ -545,9 +712,8 @@ export default function Dashboard() {
               {trendLoad ? (
                 <div className="space-y-3">{[1,2,3].map(i => <div key={i} className="h-16 md:h-20 bg-surface-container-low rounded-xl animate-pulse" />)}</div>
               ) : trending.length > 0 ? (
-                // Mobile: Bento-card style. Desktop: list rows.
                 <>
-                  {/* Large featured card (mobile only) */}
+                  {/* Mobile: Bento-card style */}
                   <div className="md:hidden">
                     {trending.slice(0, 1).map((claim, i) => {
                       const firstReview = claim.claimReview[0]

@@ -286,7 +286,7 @@ export default function LiveRadar() {
               <div className="space-y-3">
                 {filteredCards.slice(0, 10).map((card, i) => {
                   const vs = VERDICT_STYLE[card.verdict] ?? VERDICT_STYLE.UNCERTAIN
-                  const showCybercrime = card.verdict === 'REFUTED' && card.viralScore > 75
+                  const showCybercrime = card.verdict === 'REFUTED'
                   const isFeatured = i === 0
 
                   return (
@@ -417,7 +417,13 @@ export default function LiveRadar() {
                 className="absolute inset-0 opacity-[0.05] pointer-events-none z-0"
                 style={{ backgroundImage: 'radial-gradient(circle, #ffffff 1px, transparent 1px)', backgroundSize: '28px 28px' }}
               />
-              <IndiaMap hotspots={MAP_HOTSPOTS} />
+              <IndiaMap
+                hotspots={MAP_HOTSPOTS}
+                onHotspotClick={(hotspot) => {
+                  // Navigate to verification page for this hotspot's claim
+                  window.open(`https://www.google.com/search?q=${encodeURIComponent(hotspot.claim)}`, '_blank', 'noopener,noreferrer')
+                }}
+              />
               <div className="absolute bottom-5 left-5 right-5 flex justify-between items-end pointer-events-none">
                 <div className="bg-black/55 backdrop-blur-md p-4 rounded-2xl border border-white/10 text-white">
                   <div className="flex items-center gap-2 mb-2">
@@ -469,7 +475,7 @@ export default function LiveRadar() {
                 <div className="space-y-4 mt-3">
                   {filteredCards.slice(0, 8).map((card, i) => {
                     const vs = VERDICT_STYLE[card.verdict] ?? VERDICT_STYLE.UNCERTAIN
-                    const showCybercrime = card.verdict === 'REFUTED' && card.viralScore > 75
+                    const showCybercrime = card.verdict === 'REFUTED'
                     return (
                       <div
                         key={i}

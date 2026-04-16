@@ -48,10 +48,10 @@ export function detectInputType(input: string, file?: File): InputType {
 }
 
 // ─── URL claim extraction: fetch page title + description via proxy ───────────
-export async function extractClaimFromUrl(url: string): Promise<string> {
+export async function extractClaimFromUrl(url: string, signal?: AbortSignal): Promise<string> {
   try {
     const proxy = `https://api.allorigins.win/get?url=${encodeURIComponent(url)}`
-    const res = await fetch(proxy)
+    const res = await fetch(proxy, { signal })
     if (!res.ok) return url
     const data = await res.json()
     const html: string = data.contents ?? ''
@@ -113,7 +113,7 @@ function getTopicPrefix(text: string): string {
 
 // ─── Google Fact Check API — Context-aware multi-pass historical search ────────
 // Fires 6 parallel requests with different context-enriched strategies
-export async function factCheckQuery(query: string): Promise<FactCheckResponse> {
+export async function factCheckQuery(query: string, signal?: AbortSignal): Promise<FactCheckResponse> {
   const BASE = 'https://factchecktools.googleapis.com/v1alpha1/claims:search'
 
   const words = query.trim().split(/\s+/)
@@ -129,20 +129,31 @@ export async function factCheckQuery(query: string): Promise<FactCheckResponse> 
   const buildUrl = (q: string, lang = 'en') =>
     `${BASE}?query=${encodeURIComponent(q)}&languageCode=${lang}&pageSize=25&key=${FACT_CHECK_KEY}`
 
+  // Helper: fetch with 8s timeout, respects global abort signal
+  const safeFetch = (url: string) => {
+    const ctrl = new AbortController()
+    const tid = setTimeout(() => ctrl.abort(), 8000)
+    // Link to parent signal
+    signal?.addEventListener('abort', () => ctrl.abort())
+    return fetch(url, { signal: ctrl.signal })
+      .then(r => { clearTimeout(tid); return r.ok ? r.json() as Promise<FactCheckResponse> : Promise.reject() })
+      .catch(() => { clearTimeout(tid); return Promise.reject() })
+  }
+
   try {
     const results = await Promise.allSettled([
       // Pass 1: full original query
-      fetch(buildUrl(query)).then(r => r.ok ? r.json() as Promise<FactCheckResponse> : Promise.reject()),
+      safeFetch(buildUrl(query)),
       // Pass 2: short (5 words)
-      fetch(buildUrl(short)).then(r => r.ok ? r.json() as Promise<FactCheckResponse> : Promise.reject()),
+      safeFetch(buildUrl(short)),
       // Pass 3: mid (10 words)
-      fetch(buildUrl(mid)).then(r => r.ok ? r.json() as Promise<FactCheckResponse> : Promise.reject()),
+      safeFetch(buildUrl(mid)),
       // Pass 4: semantic core — named entities / numbers only
-      core ? fetch(buildUrl(core)).then(r => r.ok ? r.json() as Promise<FactCheckResponse> : Promise.reject()) : Promise.reject('no core'),
+      core ? safeFetch(buildUrl(core)) : Promise.reject('no core'),
       // Pass 5: topic-enriched query — best for India topic clusters
-      topicQ ? fetch(buildUrl(topicQ)).then(r => r.ok ? r.json() as Promise<FactCheckResponse> : Promise.reject()) : Promise.reject('no topic'),
+      topicQ ? safeFetch(buildUrl(topicQ)) : Promise.reject('no topic'),
       // Pass 6: Hindi language pass for India-specific claims
-      fetch(buildUrl(keywords || short, 'hi')).then(r => r.ok ? r.json() as Promise<FactCheckResponse> : Promise.reject()),
+      safeFetch(buildUrl(keywords || short, 'hi')),
     ])
 
     const allClaims: FactCheckClaim[] = []
@@ -166,31 +177,44 @@ export async function factCheckQuery(query: string): Promise<FactCheckResponse> 
   }
 }
 
-// ─── News API — 3-year historical search ─────────────────────────────────────
-// Fires 4 parallel requests: relevancy-sorted all-time + 3 yearly buckets.
-// Tries direct NewsAPI first (works on deployed domains), falls back to allorigins proxy.
-export async function fetchRelatedNews(query: string): Promise<NewsArticle[]> {
-  const q = encodeURIComponent(query.slice(0, 100))
+// ─── News Cache (5-min TTL) ───────────────────────────────────────────────────
+interface NewsCacheEntry { articles: NewsArticle[]; ts: number }
+const newsCache = new Map<string, NewsCacheEntry>()
+const NEWS_CACHE_TTL = 5 * 60 * 1000 // 5 minutes
+
+// ─── News API — Prioritized date waterfall ────────────────────────────────────
+// Strategy: try 24h first → 7 days → 30 days → all-time
+// Each window that returns ≥ 2 articles wins immediately (fast-path)
+// Falls back to allorigins CORS proxy if direct request fails (localhost dev)
+export async function fetchRelatedNews(query: string, signal?: AbortSignal): Promise<NewsArticle[]> {
+  const cacheKey = query.slice(0, 80).toLowerCase()
+  const cached = newsCache.get(cacheKey)
+  if (cached && Date.now() - cached.ts < NEWS_CACHE_TTL) {
+    return cached.articles
+  }
+
+  const q   = encodeURIComponent(query.slice(0, 100))
   const key = NEWS_API_KEY
+  const now = new Date()
 
-  // Date buckets going back 3 years
-  const today = new Date().toISOString().slice(0, 10)
-  const y1ago = new Date(Date.now() - 365 * 86400000).toISOString().slice(0, 10)
-  const y2ago = new Date(Date.now() - 730 * 86400000).toISOString().slice(0, 10)
-  const y3ago = new Date(Date.now() - 1095 * 86400000).toISOString().slice(0, 10)
+  const dateStr = (daysBack: number) =>
+    new Date(now.getTime() - daysBack * 86400000).toISOString().slice(0, 10)
 
-  const buildDirectUrl = (from: string, to: string, sortBy = 'relevancy') =>
+  const todayStr = now.toISOString().slice(0, 10)
+
+  const buildDirectUrl = (from: string, to: string, sortBy = 'publishedAt') =>
     `https://newsapi.org/v2/everything?q=${q}&from=${from}&to=${to}&sortBy=${sortBy}&pageSize=10&language=en&apiKey=${key}`
 
   const buildProxyUrl = (directUrl: string) =>
     `https://api.allorigins.win/get?url=${encodeURIComponent(directUrl)}`
 
-  const fetchWithFallback = async (from: string, to: string, sortBy = 'relevancy'): Promise<NewsArticle[]> => {
+  const fetchWindow = async (from: string, to: string, sortBy = 'publishedAt'): Promise<NewsArticle[]> => {
     const direct = buildDirectUrl(from, to, sortBy)
     const ctrl = new AbortController()
-    const tid = setTimeout(() => ctrl.abort(), 10000)
+    const tid = setTimeout(() => ctrl.abort(), 8000)
+    signal?.addEventListener('abort', () => ctrl.abort())
+
     try {
-      // Try direct first (works on Netlify/Vercel deployed domains)
       const res = await fetch(direct, { signal: ctrl.signal })
       clearTimeout(tid)
       if (res.ok) {
@@ -200,9 +224,14 @@ export async function fetchRelatedNews(query: string): Promise<NewsArticle[]> {
     } catch {
       clearTimeout(tid)
     }
-    // Fallback: allorigins CORS proxy
+
+    // Proxy fallback
     try {
-      const res = await fetch(buildProxyUrl(direct))
+      const ctrl2 = new AbortController()
+      const tid2 = setTimeout(() => ctrl2.abort(), 8000)
+      signal?.addEventListener('abort', () => ctrl2.abort())
+      const res = await fetch(buildProxyUrl(direct), { signal: ctrl2.signal })
+      clearTimeout(tid2)
       if (!res.ok) return []
       const wrapper = await res.json()
       const data = JSON.parse(wrapper.contents ?? '{}')
@@ -212,29 +241,54 @@ export async function fetchRelatedNews(query: string): Promise<NewsArticle[]> {
     }
   }
 
+  const dedup = (articles: NewsArticle[]) => {
+    const seen = new Set<string>()
+    return articles.filter(a =>
+      a.title && a.title !== '[Removed]' && !seen.has(a.title) && seen.add(a.title)
+    )
+  }
+
+  let result: NewsArticle[] = []
+
   try {
-    const results = await Promise.allSettled([
-      fetchWithFallback(y1ago, today, 'relevancy'),
-      fetchWithFallback(y2ago, y1ago, 'relevancy'),
-      fetchWithFallback(y3ago, y2ago, 'relevancy'),
-      fetchWithFallback(y1ago, today, 'publishedAt'),
-    ])
-
-    const all: NewsArticle[] = []
-    for (const r of results) {
-      if (r.status === 'fulfilled') all.push(...r.value)
+    // ── Priority 1: Last 24–48 hours (most recent) ──────────────────────
+    const h48 = await fetchWindow(dateStr(2), todayStr, 'publishedAt')
+    const recent48 = dedup(h48)
+    if (recent48.length >= 2) {
+      result = recent48.slice(0, 8)
+    } else {
+      // ── Priority 2: Last 7 days ──────────────────────────────────────
+      const [w7relevancy, w7recent] = await Promise.all([
+        fetchWindow(dateStr(7), todayStr, 'relevancy'),
+        fetchWindow(dateStr(7), todayStr, 'publishedAt'),
+      ])
+      const week7 = dedup([...w7relevancy, ...w7recent])
+      if (week7.length >= 2) {
+        result = week7.slice(0, 8)
+      } else {
+        // ── Priority 3: Last 30 days ─────────────────────────────────
+        const [m1relevancy, m1recent] = await Promise.all([
+          fetchWindow(dateStr(30), todayStr, 'relevancy'),
+          fetchWindow(dateStr(30), todayStr, 'publishedAt'),
+        ])
+        const month1 = dedup([...m1relevancy, ...m1recent])
+        if (month1.length >= 1) {
+          result = month1.slice(0, 8)
+        } else {
+          // ── Priority 4: Older archive (up to 1 year) ─────────────
+          const archive = await fetchWindow(dateStr(365), dateStr(30), 'relevancy')
+          result = dedup(archive).slice(0, 8)
+        }
+      }
     }
-
-    // Deduplicate by title, filter removed articles
-    const seenTitles = new Set<string>()
-    return all
-      .filter(a => a.title && a.title !== '[Removed]' && !seenTitles.has(a.title) && seenTitles.add(a.title))
-      .slice(0, 8)
-
   } catch (e) {
     console.warn('News API:', e)
-    return []
+    result = []
   }
+
+  // Cache result
+  newsCache.set(cacheKey, { articles: result, ts: Date.now() })
+  return result
 }
 
 // ─── Trending India fact-check topics ────────────────────────────────────────
@@ -266,7 +320,11 @@ export async function fetchTrendingIndiaTopics(): Promise<FactCheckClaim[]> {
 }
 
 // ─── HuggingFace Sentiment ────────────────────────────────────────────────────
-export async function analyzeSentiment(text: string): Promise<SentimentScore[]> {
+export async function analyzeSentiment(text: string, signal?: AbortSignal): Promise<SentimentScore[]> {
+  const ctrl = new AbortController()
+  const tid = setTimeout(() => ctrl.abort(), 6000) // 6s timeout
+  signal?.addEventListener('abort', () => ctrl.abort())
+
   try {
     const res = await fetch(
       'https://api-inference.huggingface.co/models/cardiffnlp/twitter-roberta-base-sentiment-latest',
@@ -277,12 +335,15 @@ export async function analyzeSentiment(text: string): Promise<SentimentScore[]> 
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ inputs: text.slice(0, 512) }),
+        signal: ctrl.signal,
       }
     )
+    clearTimeout(tid)
     if (!res.ok) throw new Error(`HF API ${res.status}`)
     const data = await res.json()
     return Array.isArray(data[0]) ? (data[0] as SentimentScore[]) : (data as SentimentScore[])
   } catch (e) {
+    clearTimeout(tid)
     console.warn('HuggingFace Sentiment API:', e)
     return []
   }
