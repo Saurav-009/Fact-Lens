@@ -219,45 +219,47 @@ function safeFetchJson<T>(url: string, timeoutMs: number, signal?: AbortSignal):
 
 // ─── NEWS DATA — via Netlify function ONLY ────────────────────────────────────
 //
-// ALL GNews calls go through /.netlify/functions/getNews (server-side).
-// This eliminates CORS errors and 429 rate limits.
-// For claim-specific searches, the headlines cache is searched first;
-// if nothing relevant is found, /.netlify/functions/news?q=<query> is tried.
+// ALL GNews + NewsAPI calls are server-side only via /.netlify/functions/getNews.
+// The function accepts:
+//   ?q=<claim>   → claim-specific search (GNews primary, NewsAPI fallback)
+//   (no q)       → broad India headlines for Live Radar
 //
-// NEVER call https://gnews.io/* directly from the browser.
+// NEVER call https://gnews.io/* or https://newsapi.org/* from the browser.
 
 /**
- * Search the getNews headlines cache for articles relevant to a claim query.
- * Falls back to the Netlify /news?q= endpoint for targeted searches.
+ * Fetch news via Netlify function for claim verification.
+ *
+ * Primary:   /.netlify/functions/getNews?q=<claim>  (GNews + NewsAPI server-side)
+ * Tertiary:  RSS feed fallback via allorigins proxy
  */
 async function fetchNewsViaNetlify(
   query:  string,
   signal?: AbortSignal
 ): Promise<NewsArticle[]> {
-  // First: try the /getNews headlines (likely already in localStorage)
-  try {
-    interface GetNewsResponse { articles?: NewsArticle[]; error?: string }
-    const data = await safeFetchJson<GetNewsResponse>('/.netlify/functions/getNews', 6000, signal)
-    if (data.articles && data.articles.length > 0) {
-      const queryWords = query.toLowerCase().split(/\s+/).filter(w => w.length > 3)
-      const relevant   = data.articles.filter(a => {
-        const text = `${a.title} ${a.description ?? ''}`.toLowerCase()
-        return queryWords.some(w => text.includes(w))
-      })
-      if (relevant.length >= 2) return relevant.slice(0, 10)
-    }
-  } catch { /* fallthrough to targeted search */ }
+  interface GetNewsResponse { articles?: NewsArticle[]; error?: string; cached?: boolean }
 
-  // Second: targeted search via the /news?q= proxy (NewsAPI server-side)
+  const q   = encodeURIComponent(query.slice(0, 200))
+  const url = `/.netlify/functions/getNews?q=${q}`
+
   try {
-    interface NetlifyNewsResponse { articles?: NewsArticle[]; error?: string }
-    const q   = encodeURIComponent(query.slice(0, 100))
-    const url = `/.netlify/functions/news?q=${q}`
-    const data = await safeFetchJson<NetlifyNewsResponse>(url, 8000, signal)
-    if (data.error) console.warn('[fetchNewsViaNetlify]', data.error)
-    return data.articles ?? []
+    const data = await safeFetchJson<GetNewsResponse>(url, 10_000, signal)
+
+    if (data.error) {
+      console.warn('[fetchNewsViaNetlify] Server error:', data.error)
+    }
+
+    const articles = data.articles ?? []
+    console.log(`[fetchNewsViaNetlify] getNews?q="${query.slice(0,40)}" → ${articles.length} articles (cached: ${data.cached ?? false})`)
+    return articles
+
   } catch (e) {
-    console.info('[fetchNewsViaNetlify] /news endpoint not available (local dev?):', (e as Error).message)
+    const msg = (e as Error).message
+    // Expected in local dev (function not running locally)
+    if (msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('HTTP 404')) {
+      console.info('[fetchNewsViaNetlify] Netlify function not available in local dev — will use RSS fallback')
+    } else {
+      console.warn('[fetchNewsViaNetlify] fetch failed:', msg)
+    }
     return []
   }
 }
@@ -313,35 +315,47 @@ async function fetchRSSFallback(query: string, signal?: AbortSignal): Promise<Ne
 
   const all: NewsArticle[] = []
   for (const r of results) { if (r.status === 'fulfilled') all.push(...r.value) }
-  return dedupArticles(sortByDate(all)).slice(0, 8)
+  const rssArticles = dedupArticles(sortByDate(all)).slice(0, 8)
+  if (rssArticles.length > 0) console.log(`[RSS Fallback] +${rssArticles.length} articles`)
+  return rssArticles
 }
 
 // ─── CENTRAL fetchNewsData ────────────────────────────────────────────────────
-// Used by Dashboard + Verdict for claim verification context.
-// NOT used by LiveRadar (which uses newsCache.ts → getNews Netlify function).
+// Entry point for Dashboard + LiveRadar verification pipeline.
+// Pipeline:
+//   1. /.netlify/functions/getNews?q= (GNews primary, NewsAPI fallback) — server-side
+//   2. RSS feeds via allorigins proxy — tertiary fallback
+//
+// Results are cached 5 minutes in memory to avoid redundant calls.
 
 export async function fetchNewsData(
   query:  string,
   signal?: AbortSignal
 ): Promise<NewsArticle[]> {
-  const cacheKey = query.slice(0, 100).toLowerCase()
-  const cached = newsCache.get(cacheKey)
-  if (cached && Date.now() - cached.ts < NEWS_CACHE_TTL) return cached.articles
+  const cacheKey = query.slice(0, 100).toLowerCase().trim()
+  const cached   = newsCache.get(cacheKey)
+  if (cached && Date.now() - cached.ts < NEWS_CACHE_TTL) {
+    console.log(`[fetchNewsData] Memory cache hit for "${cacheKey.slice(0,40)}" (${cached.articles.length} articles)`)
+    return cached.articles
+  }
 
-  let merged = await fetchNewsViaNetlify(query, signal).catch(() => [] as NewsArticle[])
+  // Step 1: Netlify function (GNews + NewsAPI, server-side)
+  const netlifyArticles = await fetchNewsViaNetlify(query, signal)
+  console.log(`FACT CHECKS via Netlify: ${netlifyArticles.length} articles`)
 
-  // Prefer last 48h articles
-  const recent48 = merged.filter(a => !olderThanHours(a.publishedAt, 48))
-  merged = (recent48.length >= 2 ? recent48 : merged).slice(0, 10)
+  // Prefer articles from last 48h
+  const recent48 = netlifyArticles.filter(a => !olderThanHours(a.publishedAt, 48))
+  let merged = (recent48.length >= 2 ? recent48 : netlifyArticles).slice(0, 10)
 
-  // RSS fallback if still < 3 results
+  // Step 2: RSS fallback if still < 3 results
   if (merged.length < 3) {
     try {
       const rss = await fetchRSSFallback(query, signal)
       merged = dedupArticles(sortByDate([...merged, ...rss])).slice(0, 10)
-      if (rss.length > 0) console.info(`[RSS Fallback] +${rss.length} articles`)
-    } catch (e) { console.warn('[RSS Fallback]', e) }
+    } catch (e) { console.warn('[RSS Fallback error]', e) }
   }
+
+  console.log(`TOTAL ARTICLES for "${query.slice(0,40)}": ${merged.length}`)
 
   newsCache.set(cacheKey, { articles: merged, ts: Date.now() })
   return merged
@@ -350,11 +364,11 @@ export async function fetchNewsData(
 // Backward-compatible alias
 export const fetchRelatedNews = fetchNewsData
 
-// fetchGNewsHeadlines is no longer called from the frontend.
-// LiveRadar uses newsCache.ts → /.netlify/functions/getNews instead.
-// Kept as a no-op stub in case any legacy code imports it.
+// No-op stubs — all GNews calls are now server-side via getNews.js
 export async function fetchGNewsHeadlines(): Promise<NewsArticle[]> { return [] }
 export async function fetchGNewsSearch():    Promise<NewsArticle[]> { return [] }
+
+
 
 
 
