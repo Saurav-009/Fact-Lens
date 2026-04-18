@@ -220,43 +220,54 @@ function safeFetchJson<T>(url: string, timeoutMs: number, signal?: AbortSignal):
 // ─── NEWS DATA — via Netlify function ONLY ────────────────────────────────────
 //
 // ALL GNews + NewsAPI calls are server-side only via /.netlify/functions/getNews.
-// The function accepts:
-//   ?q=<claim>   → claim-specific search (GNews primary, NewsAPI fallback)
-//   (no q)       → broad India headlines for Live Radar
+// The function uses cascading time ranges (24h → 7d → 30d → 6m) and stops as
+// soon as ≥5 articles are found, preventing wasteful API calls.
 //
 // NEVER call https://gnews.io/* or https://newsapi.org/* from the browser.
 
+// Module-level: readable after fetchNewsData() resolves
+let _lastNewsTimeRange = 'unknown'
+export function getLastNewsTimeRange(): string { return _lastNewsTimeRange }
+
 /**
  * Fetch news via Netlify function for claim verification.
- *
- * Primary:   /.netlify/functions/getNews?q=<claim>  (GNews + NewsAPI server-side)
- * Tertiary:  RSS feed fallback via allorigins proxy
+ * Uses cascading time ranges (24h → 7d → 30d → 6m) on the server.
+ * Returns articles and stores timeRangeUsed in _lastNewsTimeRange.
  */
 async function fetchNewsViaNetlify(
   query:  string,
   signal?: AbortSignal
 ): Promise<NewsArticle[]> {
-  interface GetNewsResponse { articles?: NewsArticle[]; error?: string; cached?: boolean }
+  interface GetNewsResponse {
+    articles?:      NewsArticle[]
+    timeRangeUsed?: string
+    cached?:        boolean
+    error?:         string
+  }
 
   const q   = encodeURIComponent(query.slice(0, 200))
   const url = `/.netlify/functions/getNews?q=${q}`
 
   try {
-    const data = await safeFetchJson<GetNewsResponse>(url, 10_000, signal)
+    const data = await safeFetchJson<GetNewsResponse>(url, 12_000, signal)
 
-    if (data.error) {
-      console.warn('[fetchNewsViaNetlify] Server error:', data.error)
-    }
+    if (data.error) console.warn('[fetchNewsViaNetlify] Server error:', data.error)
 
-    const articles = data.articles ?? []
-    console.log(`[fetchNewsViaNetlify] getNews?q="${query.slice(0,40)}" → ${articles.length} articles (cached: ${data.cached ?? false})`)
+    const articles      = data.articles ?? []
+    const timeRangeUsed = data.timeRangeUsed ?? 'unknown'
+
+    // Store for caller to read via getLastNewsTimeRange()
+    _lastNewsTimeRange = timeRangeUsed
+
+    console.log(`TIME RANGE USED: ${timeRangeUsed}`)
+    console.log(`ARTICLES FOUND: ${articles.length} (cached: ${data.cached ?? false})`)
+
     return articles
 
   } catch (e) {
     const msg = (e as Error).message
-    // Expected in local dev (function not running locally)
     if (msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('HTTP 404')) {
-      console.info('[fetchNewsViaNetlify] Netlify function not available in local dev — will use RSS fallback')
+      console.info('[fetchNewsViaNetlify] Netlify function not available (local dev) — RSS fallback will run')
     } else {
       console.warn('[fetchNewsViaNetlify] fetch failed:', msg)
     }
@@ -339,9 +350,8 @@ export async function fetchNewsData(
     return cached.articles
   }
 
-  // Step 1: Netlify function (GNews + NewsAPI, server-side)
   const netlifyArticles = await fetchNewsViaNetlify(query, signal)
-  console.log(`FACT CHECKS via Netlify: ${netlifyArticles.length} articles`)
+  console.log(`GNEWS+NEWSAPI articles: ${netlifyArticles.length}  timeRange: ${_lastNewsTimeRange}`)
 
   // Prefer articles from last 48h
   const recent48 = netlifyArticles.filter(a => !olderThanHours(a.publishedAt, 48))

@@ -595,40 +595,78 @@ function daysSincePublished(publishedAt: string): number {
   catch { return 999 }
 }
 
-// News evidence scorer: returns confidence points (0-85) from news coverage alone
+// ─── CONTRADICTION KEYWORDS ─────────────────────────────────────────────────
+// Articles containing these words in title/description get a confidence penalty
+const CONTRADICTION_KEYWORDS = [
+  'fake', 'hoax', 'false', 'debunked', 'misleading', 'misinformation',
+  'not true', 'fabricated', 'rumour', 'rumor', 'baseless', 'disinformation',
+  'no evidence', 'unverified', 'disputed', 'refuted', 'incorrect',
+]
+
+function hasContradictionKeyword(article: NewsArticle): boolean {
+  const text = `${article.title} ${article.description ?? ''}`.toLowerCase()
+  return CONTRADICTION_KEYWORDS.some(kw => text.includes(kw))
+}
+
+// Recency weight from _bucket tag (set by getNews.js) or fallback to age calculation
+function recencyWeight(article: NewsArticle): number {
+  if (article._bucket) {
+    if (article._bucket === '24h') return 20
+    if (article._bucket === '7d')  return 15
+    if (article._bucket === '30d') return 10
+    if (article._bucket === '6m')  return  5
+    if (article._bucket === '48h') return 18  // Live Radar headlines
+  }
+  // Fallback: calculate from publishedAt
+  const ageDays = daysSincePublished(article.publishedAt)
+  if (ageDays <= 1)   return 20
+  if (ageDays <= 7)   return 15
+  if (ageDays <= 30)  return 10
+  if (ageDays <= 180) return  5
+  return 0
+}
+
 function scoreNewsEvidence(
   news: NewsArticle[],
   topics: string[],
-): { confidence: number; trustedCount: number; factCheckerCount: number; recentCount: number } {
+): { confidence: number; trustedCount: number; factCheckerCount: number; recentCount: number; contradictionPenalty: number } {
   const relevant = filterRelevantNews(news, topics)
 
   if (relevant.length === 0) {
-    return { confidence: 0, trustedCount: 0, factCheckerCount: 0, recentCount: 0 }
+    return { confidence: 0, trustedCount: 0, factCheckerCount: 0, recentCount: 0, contradictionPenalty: 0 }
   }
 
-  let confidence = 0
-  let trustedCount = 0, factCheckerCount = 0, recentCount = 0
+  let rawConfidence = 0
+  let trustedCount  = 0, factCheckerCount = 0, recentCount = 0, contradictionPenalty = 0
 
   for (const a of relevant) {
-    const tier = getSourceTier(a.source.name)
+    const tier    = getSourceTier(a.source.name)
+    const rWeight = recencyWeight(a)      // +20/+15/+10/+5 from _bucket tag or publishedAt
     const ageDays = daysSincePublished(a.publishedAt)
-    const recencyBonus = ageDays <= 2 ? 4 : ageDays <= 7 ? 2 : 0
 
-    if (tier === 3) { confidence += 18 + recencyBonus; factCheckerCount++ }
-    else if (tier === 1) { confidence += 14 + recencyBonus; trustedCount++ }
-    else if (tier === 2) { confidence += 9  + recencyBonus; trustedCount++ }
-    else { confidence += 4 + recencyBonus }   // unknown source — minimal score
+    // Base tier score + recency weight
+    if (tier === 3) { rawConfidence += 18 + rWeight; factCheckerCount++ }
+    else if (tier === 1) { rawConfidence += 14 + rWeight; trustedCount++ }
+    else if (tier === 2) { rawConfidence +=  9 + rWeight; trustedCount++ }
+    else { rawConfidence += 4 + rWeight }   // unknown source — minimal base
+
+    // Contradiction penalty: article explicitly debunks / labels claim fake
+    if (hasContradictionKeyword(a)) contradictionPenalty += 30
 
     if (ageDays <= 7) recentCount++
   }
 
+  console.log(`[scoreNews] raw=${rawConfidence} penalty=${contradictionPenalty} recentCount=${recentCount}`)
+
   return {
-    confidence: Math.min(85, confidence),
+    confidence:          Math.min(85, Math.max(0, rawConfidence - contradictionPenalty)),
     trustedCount,
     factCheckerCount,
     recentCount,
+    contradictionPenalty,
   }
 }
+
 
 // ─── STEP 5: DECISION ENGINE (Weighted Multi-Source) ─────────────────────────
 //
@@ -757,6 +795,16 @@ function decideFromAPIClaims(
   // CASE 2: No fact-checks — derive verdict from news + sentiment alone
   // ════════════════════════════════════════════════════════════════════════
 
+  // HIGH CONTRADICTION PENALTY: news articles are explicitly debunking the claim
+  // (e.g. articles titled "Fact Check: X has NOT happened" with "fake/hoax" in title)
+  if (newsScore.contradictionPenalty >= 30) {
+    const conf = Math.min(92, Math.round(
+      45 + newsScore.contradictionPenalty * 0.7 + newsScore.recentCount * 5 + conspiracyPenalty
+    ))
+    console.log(`[CASE2] contradictionPenalty=${newsScore.contradictionPenalty} → REFUTED conf=${conf}`)
+    return { verdict: 'REFUTED', confidence: Math.max(35, conf) }
+  }
+
   // Multiple trusted/fact-checker sources → lean SUPPORTED
   if (newsScore.factCheckerCount >= 1 && newsScore.confidence >= 35) {
     const conf = Math.min(78, Math.round(newsScore.confidence * 0.85 + conspiracyPenalty))
@@ -766,6 +814,12 @@ function decideFromAPIClaims(
   if (newsScore.trustedCount >= 2 && newsScore.confidence >= 30) {
     const conf = Math.min(72, Math.round(newsScore.confidence * 0.80 + conspiracyPenalty))
     return { verdict: 'SUPPORTED', confidence: Math.max(28, conf) }
+  }
+
+  // Moderate contradiction: articles are skeptical but not conclusive
+  if (newsScore.contradictionPenalty > 0 && newsScore.confidence < 20) {
+    const conf = Math.min(60, Math.round(35 + newsScore.contradictionPenalty * 0.4 + conspiracyPenalty))
+    return { verdict: 'REFUTED', confidence: Math.max(25, conf) }
   }
 
   // Some news coverage but unverified
@@ -793,6 +847,7 @@ function decideFromAPIClaims(
   // Truly no evidence at all → UNCERTAIN with LOW confidence (never 54%)
   return { verdict: 'UNCERTAIN', confidence: 18 }
 }
+
 
 // ─── STEP 7: CREDIBILITY SCORE (DB match path only) ──────────────────────────
 // Only used when a match is found in VERIFIED_FACTS_DB.
@@ -914,10 +969,11 @@ function buildEvidenceFromAPI(
  * Numbers are compared EXACTLY.
  */
 export function runFactEngine(
-  claim:     string,
-  rawClaims: FactCheckClaim[],
-  news:      NewsArticle[],
-  sentiment: SentimentScore[]
+  claim:         string,
+  rawClaims:     FactCheckClaim[],
+  news:          NewsArticle[],
+  sentiment:     SentimentScore[],
+  timeRangeUsed?: string        // e.g. '24h', '24h + 7d' — from getNews.js cascade
 ): StructuredResult {
 
   // STEP 1 — Claim Type
@@ -1022,13 +1078,16 @@ export function runFactEngine(
     reasoning += ` ⚠ Note: This claim contains conspiracy theory markers — extra scrutiny applied and confidence reduced.`
   }
 
-  // Append data availability info
-  const totalEvidence = relevantClaims.length + news.length
+  // Append data availability info + time range
+  const totalEvidence  = relevantClaims.length + news.length
+  const timeRangeLabel = timeRangeUsed ? ` last ${timeRangeUsed}` : ''
   if (totalEvidence === 0) {
     reasoning += ` [Data: No fact-checks or news coverage found — verdict based on text analysis only.]`
   } else {
-    reasoning += ` [Data: ${relevantClaims.length} fact-check result(s), ${news.length} news article(s)]`
+    reasoning += ` [Data: ${relevantClaims.length} fact-check result(s), ${news.length} news article(s) analyzed${timeRangeLabel}]`
   }
+
+  console.log(`FINAL SCORE: ${confidence}  VERDICT: ${verdict}  TIME RANGE: ${timeRangeUsed ?? 'n/a'}`)
 
   return {
     claim,
@@ -1040,7 +1099,8 @@ export function runFactEngine(
     key_fact,
     evidence_log,
     reality_check,
-    evidence_count: totalEvidence,
-    news_count: news.length,
+    evidence_count:   totalEvidence,
+    news_count:       news.length,
+    news_time_range:  timeRangeUsed ?? 'unknown',
   }
 }

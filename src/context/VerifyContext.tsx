@@ -28,6 +28,7 @@ export interface VerificationEntry {
   reality_check?: { passed: boolean; flag: string; reason: string }
   evidence_count?: number       // total evidence pieces used
   news_count?: number           // news articles found
+  news_time_range?: string      // cascading time bucket used: '24h', '24h + 7d', etc.
 }
 
 

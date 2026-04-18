@@ -2,19 +2,24 @@
  * Netlify Function: /.netlify/functions/getNews
  *
  * TWO modes:
- *   1. GET /getNews              → headlines for Live Radar (broad India query, cached 24h server-side)
- *   2. GET /getNews?q=<claim>   → claim-specific search for verification (cached 5min per query)
+ *   1. GET /getNews              → headlines for Live Radar (broad India query, cached 24h)
+ *   2. GET /getNews?q=<claim>   → claim-specific verification (cascading time ranges)
  *
- * Sources (in priority order):
- *   1. GNews API  (process.env.GNEWS_API_KEY)
- *   2. NewsAPI    (process.env.NEWS_API_KEY) — only called as fallback when GNews returns < 3
+ * Verification mode (q= present) — CASCADING TIME RANGES:
+ *   1. Last 24h  → if ≥ 5 articles STOP
+ *   2. Last 7d   → if ≥ 5 articles STOP
+ *   3. Last 30d  → if ≥ 5 articles STOP
+ *   4. Last 6m   → use whatever we have
  *
- * Both sources are ONLY called server-side — never from the browser.
- * This eliminates all CORS errors and 429 rate limits.
+ * Sources per range (priority order):
+ *   1. GNews API  (GNEWS_API_KEY)  — primary
+ *   2. NewsAPI    (NEWS_API_KEY)   — fallback only if GNews < 3
  *
- * Netlify Dashboard → Site Settings → Environment Variables:
+ * Server-side only — NEVER called from the browser.
+ *
+ * Netlify Env Vars required:
  *   GNEWS_API_KEY = your gnews.io key
- *   NEWS_API_KEY  = your newsapi.org key (optional, for fallback)
+ *   NEWS_API_KEY  = your newsapi.org key (optional but recommended)
  */
 
 const CORS_HEADERS = {
@@ -25,106 +30,66 @@ const CORS_HEADERS = {
 }
 
 // ─── Server-side caches ───────────────────────────────────────────────────────
-// Headlines cache: broad India news, 24h TTL
-let headlineCache     = null
-let headlineLastFetch = 0
+let headlineCache      = null
+let headlineLastFetch  = 0
 let headlineIsFetching = false
-const HEADLINE_TTL_MS = 24 * 60 * 60 * 1000   // 24 hours
+const HEADLINE_TTL_MS  = 24 * 60 * 60 * 1000   // 24h
 
-// Query cache: claim-specific searches, 5min TTL (keyed by query string)
-const queryCache     = new Map()   // query → { articles, ts }
-const QUERY_TTL_MS   = 5 * 60 * 1000   // 5 minutes
+const queryCache   = new Map()                   // query → { articles, ts, timeRangeUsed }
+const QUERY_TTL_MS = 5 * 60 * 1000             // 5 min
 
-// ─── Debug log helper ─────────────────────────────────────────────────────────
+// ─── Time ranges for cascading verification fetch ─────────────────────────────
+const MS = { h: 3_600_000, d: 86_400_000 }
+const TIME_RANGES = [
+  { label: '24h', ms: 1  * MS.d },
+  { label: '7d',  ms: 7  * MS.d },
+  { label: '30d', ms: 30 * MS.d },
+  { label: '6m',  ms: 180 * MS.d },
+]
+
+const STOP_THRESHOLD = 5   // stop expanding time if we already have ≥ this many articles
+
 function log(...args) { console.log('[getNews]', ...args) }
 
-// ─── GNews fetch ──────────────────────────────────────────────────────────────
+// ─── ISO helpers ──────────────────────────────────────────────────────────────
+function toISO(epochMs) { return new Date(epochMs).toISOString() }
+function toDateStr(epochMs) { return new Date(epochMs).toISOString().slice(0, 10) }
 
-async function fetchGNews(query, maxArticles = 10) {
-  const GNEWS_KEY = process.env.GNEWS_API_KEY
-  if (!GNEWS_KEY) {
-    log('GNEWS_API_KEY not set')
-    return []
-  }
-
-  const q   = encodeURIComponent(query)
-  const url = `https://gnews.io/api/v4/search?q=${q}&lang=en&country=in&max=${maxArticles}&sortby=publishedAt&apikey=${GNEWS_KEY}`
-
-  log(`GNews fetch: q="${query}", max=${maxArticles}`)
-  try {
-    const res = await fetch(url, { headers: { Accept: 'application/json' } })
-    if (!res.ok) {
-      log(`GNews HTTP ${res.status}`)
-      return []
-    }
-    const data = await res.json()
-    const raw  = Array.isArray(data.articles) ? data.articles : []
-    log(`GNews returned ${raw.length} articles`)
-    return raw
-      .filter(a => a.title && a.url && a.title !== '[Removed]')
-      .map(a => ({
-        title:       (a.title || '').trim().slice(0, 300),
-        description: a.description ? String(a.description).slice(0, 400) : null,
-        url:         a.url,
-        urlToImage:  a.image || null,
-        publishedAt: a.publishedAt || new Date().toISOString(),
-        source:      { name: (a.source && a.source.name) ? a.source.name : 'GNews' },
-      }))
-  } catch (e) {
-    log('GNews fetch error:', e.message)
-    return []
+// ─── normalise article from GNews ─────────────────────────────────────────────
+function normaliseGNews(a, bucket) {
+  return {
+    title:       (a.title || '').trim().slice(0, 300),
+    description: a.description ? String(a.description).slice(0, 400) : null,
+    url:         a.url,
+    urlToImage:  a.image || null,
+    publishedAt: a.publishedAt || new Date().toISOString(),
+    source:      { name: (a.source && a.source.name) ? a.source.name : 'GNews' },
+    _bucket:     bucket,
   }
 }
 
-// ─── NewsAPI fetch (fallback only, server-side) ────────────────────────────────
-
-async function fetchNewsAPI(query, maxArticles = 10) {
-  const NEWS_KEY = process.env.NEWS_API_KEY
-  if (!NEWS_KEY) {
-    log('NEWS_API_KEY not set — skipping NewsAPI fallback')
-    return []
-  }
-
-  const q    = encodeURIComponent(query)
-  const from = new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 10)
-  const url  = `https://newsapi.org/v2/everything?q=${q}&from=${from}&sortBy=publishedAt&pageSize=${maxArticles}&language=en&apiKey=${NEWS_KEY}`
-
-  log(`NewsAPI fallback fetch: q="${query}"`)
-  try {
-    const res = await fetch(url, { headers: { Accept: 'application/json' } })
-    if (!res.ok) {
-      log(`NewsAPI HTTP ${res.status}`)
-      return []
-    }
-    const data = await res.json()
-    const raw  = Array.isArray(data.articles) ? data.articles : []
-    log(`NewsAPI returned ${raw.length} articles`)
-    return raw
-      .filter(a => a.title && a.title !== '[Removed]' && a.url)
-      .map(a => ({
-        title:       (a.title || '').slice(0, 300),
-        description: a.description ? String(a.description).slice(0, 400) : null,
-        url:         a.url,
-        urlToImage:  a.urlToImage || null,
-        publishedAt: a.publishedAt || new Date().toISOString(),
-        source:      { name: (a.source && a.source.name) ? a.source.name : 'NewsAPI' },
-      }))
-  } catch (e) {
-    log('NewsAPI fetch error:', e.message)
-    return []
+// ─── normalise article from NewsAPI ───────────────────────────────────────────
+function normaliseNewsAPI(a, bucket) {
+  return {
+    title:       (a.title || '').slice(0, 300),
+    description: a.description ? String(a.description).slice(0, 400) : null,
+    url:         a.url,
+    urlToImage:  a.urlToImage || null,
+    publishedAt: a.publishedAt || new Date().toISOString(),
+    source:      { name: (a.source && a.source.name) ? a.source.name : 'NewsAPI' },
+    _bucket:     bucket,
   }
 }
 
-// ─── Dedup by title + url ─────────────────────────────────────────────────────
-
+// ─── dedup + sort ─────────────────────────────────────────────────────────────
 function dedup(articles) {
-  const seenTitles = new Set()
-  const seenUrls   = new Set()
+  const seenT = new Set(), seenU = new Set()
   return articles.filter(a => {
-    const tk = a.title.toLowerCase().trim().slice(0, 90)
-    const uk = a.url.toLowerCase().split('?')[0]
-    if (seenTitles.has(tk) || seenUrls.has(uk)) return false
-    seenTitles.add(tk); seenUrls.add(uk)
+    const tk = (a.title || '').toLowerCase().trim().slice(0, 90)
+    const uk = (a.url || '').toLowerCase().split('?')[0]
+    if (!tk || !uk) return false
+    if (seenT.has(tk) || seenU.has(uk)) return false
+    seenT.add(tk); seenU.add(uk)
     return true
   })
 }
@@ -133,33 +98,140 @@ function sortByDate(articles) {
   return articles.sort((a, b) => new Date(b.publishedAt) - new Date(a.publishedAt))
 }
 
-// ─── Merge GNews + NewsAPI with fallback logic ─────────────────────────────────
+// ─── GNews for a specific time range ─────────────────────────────────────────
 
-async function fetchMerged(query, maxArticles = 20) {
-  log(`fetchMerged: query="${query}", max=${maxArticles}`)
+async function gnewsForRange(query, fromEpochMs, maxArticles) {
+  const GNEWS_KEY = process.env.GNEWS_API_KEY
+  if (!GNEWS_KEY) return []
 
-  // Primary: GNews
-  const gnewsArticles = await fetchGNews(query, maxArticles)
-  log(`GNEWS: ${gnewsArticles.length} articles`)
+  const from = toISO(fromEpochMs)
+  const q    = encodeURIComponent(query)
+  const url  = `https://gnews.io/api/v4/search?q=${q}&lang=en&country=in&max=${maxArticles}&from=${from}&sortby=publishedAt&apikey=${GNEWS_KEY}`
 
-  // Fallback: NewsAPI if GNews returned < 3
-  let newsApiArticles = []
-  if (gnewsArticles.length < 3) {
-    log('GNews < 3 → trying NewsAPI fallback')
-    newsApiArticles = await fetchNewsAPI(query, maxArticles)
-    log(`NEWSAPI: ${newsApiArticles.length} articles`)
+  try {
+    const res  = await fetch(url, { headers: { Accept: 'application/json' } })
+    if (!res.ok) { log(`GNews HTTP ${res.status}`); return [] }
+    const data = await res.json()
+    return Array.isArray(data.articles) ? data.articles.filter(a => a.title && a.url) : []
+  } catch (e) {
+    log('GNews error:', e.message)
+    return []
+  }
+}
+
+// ─── NewsAPI for a specific time range (fallback, backend only) ───────────────
+
+async function newsApiForRange(query, fromEpochMs, maxArticles) {
+  const NEWS_KEY = process.env.NEWS_API_KEY
+  if (!NEWS_KEY) return []
+
+  const from = toDateStr(fromEpochMs)
+  const q    = encodeURIComponent(query)
+  const url  = `https://newsapi.org/v2/everything?q=${q}&from=${from}&sortBy=publishedAt&pageSize=${maxArticles}&language=en&apiKey=${NEWS_KEY}`
+
+  try {
+    const res  = await fetch(url, { headers: { Accept: 'application/json' } })
+    if (!res.ok) { log(`NewsAPI HTTP ${res.status}`); return [] }
+    const data = await res.json()
+    return Array.isArray(data.articles)
+      ? data.articles.filter(a => a.title && a.title !== '[Removed]' && a.url)
+      : []
+  } catch (e) {
+    log('NewsAPI error:', e.message)
+    return []
+  }
+}
+
+// ─── CASCADING SEARCH — core of the verification fetch ────────────────────────
+
+async function cascadingSearch(query, maxPerRange = 10, maxTotal = 20) {
+  const now = Date.now()
+  let accumulatedArticles = []
+  let timeRangeUsed       = '6m'   // fallback: widest range
+  const rangeCounts       = {}
+
+  log(`Cascading search: "${query.slice(0, 60)}"`)
+
+  for (const range of TIME_RANGES) {
+    const fromEpochMs  = now - range.ms
+    const rangeLabel   = range.label
+
+    log(`  Trying range ${rangeLabel} (from ${toDateStr(fromEpochMs)})`)
+
+    // Primary: GNews
+    const gnewsRaw = await gnewsForRange(query, fromEpochMs, maxPerRange)
+    log(`  GNEWS ${rangeLabel}: ${gnewsRaw.length} articles`)
+
+    const gnewsArticles = gnewsRaw.map(a => normaliseGNews(a, rangeLabel))
+
+    // Fallback to NewsAPI only if GNews gave < 3
+    let newsApiArticles = []
+    if (gnewsRaw.length < 3) {
+      log(`  GNews < 3 → NewsAPI fallback for ${rangeLabel}`)
+      const newsApiRaw = await newsApiForRange(query, fromEpochMs, maxPerRange)
+      log(`  NEWSAPI ${rangeLabel}: ${newsApiRaw.length} articles`)
+      newsApiArticles = newsApiRaw.map(a => normaliseNewsAPI(a, rangeLabel))
+    }
+
+    // Merge this range into accumulator (avoid re-adding already-accumulated titles)
+    const rangeMerged = dedup(sortByDate([...gnewsArticles, ...newsApiArticles]))
+
+    // Only add genuinely new articles (dedup across ranges)
+    const existingUrls = new Set(accumulatedArticles.map(a => a.url.toLowerCase().split('?')[0]))
+    const newArticles  = rangeMerged.filter(a => !existingUrls.has(a.url.toLowerCase().split('?')[0]))
+
+    accumulatedArticles = [...accumulatedArticles, ...newArticles]
+    rangeCounts[rangeLabel] = newArticles.length
+
+    log(`  Range ${rangeLabel}: +${newArticles.length} new articles, total: ${accumulatedArticles.length}`)
+
+    // Determine which ranges have contributed articles for the label
+    const activeBuckets = Object.entries(rangeCounts)
+      .filter(([, count]) => count > 0)
+      .map(([label]) => label)
+    timeRangeUsed = activeBuckets.join(' + ') || rangeLabel
+
+    // STOP if we have enough recent coverage
+    if (accumulatedArticles.length >= STOP_THRESHOLD) {
+      log(`  ✅ Hit threshold (${STOP_THRESHOLD}) at ${rangeLabel} — stopping cascade`)
+      break
+    }
   }
 
-  const merged = dedup(sortByDate([...gnewsArticles, ...newsApiArticles]))
-  log(`TOTAL ARTICLES after merge+dedup: ${merged.length}`)
+  const finalArticles = dedup(sortByDate(accumulatedArticles)).slice(0, maxTotal)
 
-  return merged.slice(0, maxArticles)
+  log(`TIME RANGE USED: ${timeRangeUsed}`)
+  log(`ARTICLES FOUND: ${finalArticles.length}`)
+
+  return { articles: finalArticles, timeRangeUsed }
+}
+
+// ─── Broad headline fetch for Live Radar (no time-range cascade) ──────────────
+
+async function fetchHeadlines() {
+  const QUERY = 'india OR politics OR economy OR health OR technology OR breaking'
+  const now   = Date.now()
+  const from  = now - 2 * MS.d   // last 48h for headlines
+
+  log('Fetching headlines (last 48h)')
+
+  const gnewsRaw      = await gnewsForRange(QUERY, from, 20)
+  const gnewsArticles = gnewsRaw.map(a => normaliseGNews(a, '48h'))
+
+  let newsApiArticles = []
+  if (gnewsRaw.length < 5) {
+    const newsApiRaw = await newsApiForRange(QUERY, from, 20)
+    newsApiArticles  = newsApiRaw.map(a => normaliseNewsAPI(a, '48h'))
+  }
+
+  const merged = dedup(sortByDate([...gnewsArticles, ...newsApiArticles])).slice(0, 20)
+  log(`Headlines: ${merged.length} articles`)
+  return merged
 }
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
 exports.handler = async (event) => {
-  // CORS preflight
   if (event.httpMethod === 'OPTIONS') {
     return { statusCode: 200, headers: CORS_HEADERS, body: '' }
   }
@@ -170,27 +242,32 @@ exports.handler = async (event) => {
 
   const now = Date.now()
 
-  // ── MODE 1: Claim-specific search (q= provided) ───────────────────────────
+  // ── MODE 1: Claim-specific verification search ────────────────────────────
   if (query) {
     const cacheKey = query.toLowerCase().slice(0, 100)
     const cached   = queryCache.get(cacheKey)
 
     if (cached && (now - cached.ts) < QUERY_TTL_MS) {
-      log(`Query cache hit: "${cacheKey}" (${Math.round((now - cached.ts) / 1000)}s old)`)
+      log(`Query cache hit: "${cacheKey.slice(0,40)}" (${Math.round((now - cached.ts) / 1000)}s old, range: ${cached.timeRangeUsed})`)
       return {
         statusCode: 200,
         headers: CORS_HEADERS,
-        body: JSON.stringify({ articles: cached.articles, cached: true }),
+        body: JSON.stringify({
+          articles:      cached.articles,
+          timeRangeUsed: cached.timeRangeUsed,
+          cached:        true,
+        }),
       }
     }
 
     try {
-      const articles = await fetchMerged(query, 10)
-      queryCache.set(cacheKey, { articles, ts: now })
+      const { articles, timeRangeUsed } = await cascadingSearch(query)
+      queryCache.set(cacheKey, { articles, timeRangeUsed, ts: now })
+
       return {
         statusCode: 200,
         headers: CORS_HEADERS,
-        body: JSON.stringify({ articles, cached: false }),
+        body: JSON.stringify({ articles, timeRangeUsed, cached: false }),
       }
     } catch (e) {
       log('Search error:', e.message)
@@ -198,14 +275,18 @@ exports.handler = async (event) => {
       return {
         statusCode: 200,
         headers: CORS_HEADERS,
-        body: JSON.stringify({ articles: stale ? stale.articles : [], error: e.message }),
+        body: JSON.stringify({
+          articles:      stale ? stale.articles : [],
+          timeRangeUsed: stale ? stale.timeRangeUsed : '?',
+          error:         e.message,
+        }),
       }
     }
   }
 
-  // ── MODE 2: Headlines (no q= — for Live Radar) ────────────────────────────
+  // ── MODE 2: Live Radar headlines ──────────────────────────────────────────
   if (headlineCache && (now - headlineLastFetch) < HEADLINE_TTL_MS) {
-    log(`Headline cache hit (${Math.round((now - headlineLastFetch) / 3_600_000)}h old, ${headlineCache.articles.length} articles)`)
+    log(`Headline cache hit (${Math.round((now - headlineLastFetch) / 3_600_000 * 10) / 10}h old)`)
     return {
       statusCode: 200,
       headers: CORS_HEADERS,
@@ -214,7 +295,6 @@ exports.handler = async (event) => {
   }
 
   if (headlineIsFetching) {
-    log('Headline fetch already in progress — returning existing cache or empty')
     return {
       statusCode: 200,
       headers: CORS_HEADERS,
@@ -223,7 +303,7 @@ exports.handler = async (event) => {
   }
 
   if (!process.env.GNEWS_API_KEY) {
-    log('ERROR: GNEWS_API_KEY not set in Netlify env vars')
+    log('ERROR: GNEWS_API_KEY not set')
     return {
       statusCode: 500,
       headers: CORS_HEADERS,
@@ -235,21 +315,17 @@ exports.handler = async (event) => {
   }
 
   headlineIsFetching = true
-  const HEADLINE_QUERY = 'india OR politics OR economy OR health OR technology OR breaking'
-
   try {
-    const articles = await fetchMerged(HEADLINE_QUERY, 20)
-    headlineCache     = { articles }
+    const articles    = await fetchHeadlines()
+    headlineCache     = { articles, timeRangeUsed: '48h' }
     headlineLastFetch = now
-    log(`Headlines stored: ${articles.length} articles`)
-
     return {
       statusCode: 200,
       headers: CORS_HEADERS,
       body: JSON.stringify(headlineCache),
     }
   } catch (e) {
-    log('Headlines fetch error:', e.message)
+    log('Headlines error:', e.message)
     return {
       statusCode: 500,
       headers: CORS_HEADERS,

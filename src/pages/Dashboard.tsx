@@ -5,6 +5,7 @@ import {
   factCheckQuery, analyzeSentiment, fetchRelatedNews,
   detectCategory, fetchTrendingIndiaTopics,
   ratingToVerdict, extractClaimFromUrl, detectInputType,
+  getLastNewsTimeRange,
 } from '../services/api'
 import { runFactEngine, performRealityCheck } from '../services/factEngine'
 import { computeViralityScore } from '../services/viralityEngine'
@@ -440,7 +441,7 @@ export default function Dashboard() {
       const claims = fcRes.claims ?? []
 
       // ── Step 2: Run local fact engine ─────────────────────────────
-      const structured = runFactEngine(text, claims, newsRes, sentRes)
+      const structured = runFactEngine(text, claims, newsRes, sentRes, getLastNewsTimeRange())
 
       // ── Step 3: Compute virality ──────────────────────────────────
       const negativity = (sentRes as { label: string; score: number }[])?.find?.(s => s.label === 'NEGATIVE')?.score ?? 0
@@ -487,6 +488,7 @@ export default function Dashboard() {
         reality_check:  structured.reality_check,
         evidence_count: structured.evidence_count,
         news_count:     structured.news_count,
+        news_time_range: structured.news_time_range,
       }
 
       // ── Cache result ─────────────────────────────────────────────

@@ -15,7 +15,7 @@ import { useNavigate } from 'react-router-dom'
 import { useVerify } from '../context/VerifyContext'
 import {
   fetchTrendingIndiaTopics, factCheckQuery, analyzeSentiment,
-  fetchNewsData, detectCategory, ratingToVerdict,
+  fetchNewsData, detectCategory, ratingToVerdict, getLastNewsTimeRange,
 } from '../services/api'
 import {
   loadOrFetchHeadlines, forceRefresh, getCooldownRemaining,
@@ -305,7 +305,7 @@ export default function LiveRadar() {
         fetchNewsData(text),
       ])
       const claims     = fcRes.claims ?? []
-      const structured = runFactEngine(text, claims, newsRes, sentRes)
+      const structured = runFactEngine(text, claims, newsRes, sentRes, getLastNewsTimeRange())
       const entry: VerificationEntry = {
         id:                `vcr-${Date.now()}`,
         claim:             text.length > 200 ? text.slice(0, 200) + '…' : text,

@@ -192,7 +192,12 @@ export default function Verdict() {
                   {current.news.length > 0 && (
                     <div className="flex items-center gap-1">
                       <span className="material-symbols-outlined text-sm">article</span>
-                      <span>{current.news.length} related articles found</span>
+                      <span>
+                        {current.news.length} article{current.news.length !== 1 ? 's' : ''} analyzed
+                        {current.news_time_range && current.news_time_range !== 'unknown'
+                          ? ` (last ${current.news_time_range})`
+                          : ''}
+                      </span>
                     </div>
                   )}
                 </div>
