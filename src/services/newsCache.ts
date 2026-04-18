@@ -1,55 +1,49 @@
 /**
- * newsCache.ts — Smart Singleton News Cache Service
+ * newsCache.ts — Frontend News Cache (localStorage + Netlify Function)
  *
- * Design goals:
- *  - ONE API call per 24 hours (hard TTL stored in localStorage)
- *  - Module-level isFetching flag — prevents re-entrant calls even in React StrictMode
- *  - Single in-flight Promise — concurrent callers get the same result
- *  - Manual refresh gated by 10-min cooldown
- *  - Full article set stored in localStorage
+ * Architecture:
+ *   Frontend  →  /.netlify/functions/getNews  →  GNews API
  *
- * localStorage keys:
- *  - FACTLENS_HEADLINES_DATA   : JSON array of NewsArticle[]
- *  - FACTLENS_HEADLINES_TS     : epoch ms of last successful fetch (number as string)
- *  - FACTLENS_LAST_REFRESH_TS  : epoch ms of last manual refresh attempt
+ * The frontend NEVER calls gnews.io directly.
+ * All GNews calls go through the Netlify function (server-side, no CORS, no 429).
+ *
+ * Two-layer caching:
+ *   1. Server cache   — inside the Netlify Lambda (24h, across invocations)
+ *   2. Client cache   — localStorage (24h, survives page reloads)
+ *
+ * This means real GNews calls happen at most ONCE per 24 hours per Netlify container.
+ *
+ * API:
+ *   loadOrFetchHeadlines()    — main entry, cache-first
+ *   forceRefresh()            — "Update News" button with 10-min cooldown
+ *   getCooldownRemaining()    — seconds left on cooldown
+ *   getLastFetchedAt()        — ISO string of last fetch time
+ *   isNewsAvailable()         — true if function endpoint is reachable
+ *   DAILY_TTL_MS              — exported constant (24 * 3600 * 1000)
  */
 
 import type { NewsArticle } from './api'
 
 // ─── Constants ────────────────────────────────────────────────────────────────
+export const DAILY_TTL_MS    = 24 * 60 * 60 * 1000  // 24 hours
+const MANUAL_COOLDOWN_MS     = 10 * 60 * 1000        // 10 minutes
+
+// The ONE and ONLY endpoint — never call gnews.io from the browser
+const GETNEWS_ENDPOINT = '/.netlify/functions/getNews'
+
+// localStorage keys
 const LS_DATA_KEY       = 'FACTLENS_HEADLINES_DATA'
 const LS_TS_KEY         = 'FACTLENS_HEADLINES_TS'
 const LS_REFRESH_TS_KEY = 'FACTLENS_LAST_REFRESH_TS'
 
-export const DAILY_TTL_MS    = 24 * 60 * 60 * 1000  // 24 hours
-const MANUAL_COOLDOWN_MS     =  10 * 60 * 1000       // 10 minutes
-const GNEWS_CATEGORIES       = ['general', 'nation', 'health', 'technology', 'science']
-const GNEWS_MAX_PER_REQ      = 10
+// ─── Module-level guards (survive React StrictMode double-invoke) ─────────────
+let _isFetching       = false
+let _inFlightPromise: Promise<NewsArticle[]> | null = null
 
-// ─── Module-level guards (survive across React re-renders / StrictMode) ───────
-let _isFetching      = false                              // hard lock
-let _inFlightPromise: Promise<NewsArticle[]> | null = null // shared promise
-
-// ─── Key access ───────────────────────────────────────────────────────────────
-// ALWAYS log — not just in DEV — so Netlify production logs are visible too
-
-function getKey(): string {
-  // Vite requires VITE_ prefix. Never use process.env here.
-  const key = (import.meta.env.VITE_GNEWS_API_KEY ?? '') as string
-
-  // Log on every call in production AND dev to diagnose Netlify env issues
-  console.log(
-    '[newsCache] VITE_GNEWS_API_KEY check →',
-    key ? `present (${key.length} chars, starts: ${key.slice(0, 4)}***)` : 'MISSING or EMPTY'
-  )
-
-  return key
-}
-
-export function isGNewsKeyConfigured(): boolean {
-  const key = getKey()
-  // Key must exist, not be the placeholder, and be non-trivially short
-  return typeof key === 'string' && key.length >= 4 && key !== 'YOUR_GNEWS_KEY_HERE'
+// ─── Response shape from the Netlify function ─────────────────────────────────
+interface GetNewsResponse {
+  articles: NewsArticle[]
+  error?:   string
 }
 
 // ─── localStorage helpers ─────────────────────────────────────────────────────
@@ -61,7 +55,9 @@ function readCache(): { articles: NewsArticle[]; ts: number } | null {
     if (!raw || !ts) return null
     const articles = JSON.parse(raw) as NewsArticle[]
     if (!Array.isArray(articles) || articles.length === 0) return null
-    return { articles, ts: Number(ts) }   // stored as epoch ms number
+    const tsNum = Number(ts)
+    if (!isFinite(tsNum) || tsNum <= 0) return null
+    return { articles, ts: tsNum }
   } catch {
     return null
   }
@@ -70,8 +66,8 @@ function readCache(): { articles: NewsArticle[]; ts: number } | null {
 function writeCache(articles: NewsArticle[]): void {
   try {
     localStorage.setItem(LS_DATA_KEY, JSON.stringify(articles))
-    localStorage.setItem(LS_TS_KEY, String(Date.now()))  // epoch ms — unambiguous
-    console.info(`[newsCache] Wrote ${articles.length} articles to localStorage`)
+    localStorage.setItem(LS_TS_KEY, String(Date.now()))
+    console.info(`[newsCache] Saved ${articles.length} articles to localStorage`)
   } catch (e) {
     console.warn('[newsCache] localStorage write failed (quota?):', e)
   }
@@ -81,11 +77,10 @@ export function isCacheFresh(): boolean {
   const cached = readCache()
   if (!cached) return false
   const age = Date.now() - cached.ts
-  console.info(`[newsCache] Cache age: ${Math.round(age / 60000)}min (TTL 24h)`)
+  console.info(`[newsCache] Cache age: ${Math.round(age / 60000)}min (TTL 24h, fresh: ${age < DAILY_TTL_MS})`)
   return age < DAILY_TTL_MS
 }
 
-/** Seconds left before next manual refresh is allowed (0 = ready now) */
 export function getCooldownRemaining(): number {
   try {
     const raw = localStorage.getItem(LS_REFRESH_TS_KEY)
@@ -106,7 +101,8 @@ export function getLastFetchedAt(): string | null {
   try {
     const ts = localStorage.getItem(LS_TS_KEY)
     if (!ts) return null
-    return new Date(Number(ts)).toISOString()
+    const num = Number(ts)
+    return isFinite(num) && num > 0 ? new Date(num).toISOString() : null
   } catch { return null }
 }
 
@@ -119,158 +115,129 @@ export function clearNewsCache(): void {
   } catch { /* ignore */ }
 }
 
-// ─── GNews fetch ──────────────────────────────────────────────────────────────
-
-interface GNewsRawArticle {
-  title: string; description: string | null; url: string
-  source: { name: string }; publishedAt: string; image?: string | null
+// ─── Diagnostic: not about VITE_ keys — just whether endpoint returns data ────
+export function isGNewsKeyConfigured(): boolean {
+  // With the new architecture the key lives on the server.
+  // We always attempt the call; the function itself tells us if the key is missing.
+  // This returns true so the UI doesn't show a false "key not configured" warning.
+  return true
 }
-interface GNewsResponse { articles?: GNewsRawArticle[]; errors?: string[] }
 
-async function fetchOneCategory(category: string, key: string): Promise<NewsArticle[]> {
-  const url = `https://gnews.io/api/v4/top-headlines?category=${category}&lang=en&country=in&max=${GNEWS_MAX_PER_REQ}&apikey=${key}`
+// ─── Core: call the Netlify function ─────────────────────────────────────────
+
+async function fetchFromFunction(): Promise<NewsArticle[]> {
+  console.info('[newsCache] Calling /.netlify/functions/getNews …')
+
   const ctrl = new AbortController()
-  const tid  = setTimeout(() => ctrl.abort(), 12_000)  // 12s per category
+  const tid  = setTimeout(() => ctrl.abort(), 15_000)  // 15s timeout
 
   try {
-    const res = await fetch(url, { signal: ctrl.signal })
+    const res = await fetch(GETNEWS_ENDPOINT, {
+      method: 'GET',
+      headers: { 'Accept': 'application/json' },
+      signal: ctrl.signal,
+    })
     clearTimeout(tid)
+
     if (!res.ok) {
-      console.warn(`[GNews] category=${category} → HTTP ${res.status}`)
+      console.warn(`[newsCache] Function returned HTTP ${res.status}`)
       return []
     }
-    const data = await res.json() as GNewsResponse
-    const raw  = data.articles ?? []
-    console.info(`[GNews] category=${category} → ${raw.length} articles`)
-    return raw
-      .filter(a => a.title && a.url && !a.title.includes('[Removed]'))
-      .map(a => ({
-        title:       a.title.trim(),
-        description: a.description ?? null,
-        url:         a.url,
-        source:      { name: a.source?.name ?? 'GNews' },
-        publishedAt: a.publishedAt,
-        urlToImage:  a.image ?? null,
-      }))
+
+    const data = await res.json() as GetNewsResponse
+
+    if (data.error) {
+      console.warn('[newsCache] Function reported error:', data.error)
+      // Still try to use articles if any are present
+    }
+
+    const articles = Array.isArray(data.articles) ? data.articles : []
+    console.info(`[newsCache] Received ${articles.length} articles from Netlify function`)
+    return articles
+
   } catch (e) {
     clearTimeout(tid)
     const err = e as Error
-    if (err.name !== 'AbortError') {
-      console.warn(`[GNews] category=${category} failed:`, err.message)
+    if (err.name === 'AbortError') {
+      console.warn('[newsCache] Function request timed out (15s)')
+    } else {
+      console.warn('[newsCache] Function fetch failed:', err.message)
     }
     return []
   }
 }
 
-function dedupArticles(articles: NewsArticle[]): NewsArticle[] {
-  const seenUrls   = new Set<string>()
-  const seenTitles = new Set<string>()
-  return articles.filter(a => {
-    const uk = a.url.toLowerCase().split('?')[0]
-    const tk = a.title.toLowerCase().trim().slice(0, 90)
-    if (seenUrls.has(uk) || seenTitles.has(tk)) return false
-    seenUrls.add(uk); seenTitles.add(tk)
-    return true
-  })
-}
-
-/**
- * Core fetch — calls GNews for all categories in parallel.
- * Protected by _isFetching flag so it is never re-entered.
- */
-async function fetchFromGNews(): Promise<NewsArticle[]> {
-  const key = getKey()
-  if (!isGNewsKeyConfigured()) {
-    console.warn('[newsCache] fetchFromGNews: key not configured, aborting')
-    return []
-  }
-
-  try {
-    const results = await Promise.allSettled(
-      GNEWS_CATEGORIES.map(cat => fetchOneCategory(cat, key))
-    )
-    const all: NewsArticle[] = []
-    for (const r of results) {
-      if (r.status === 'fulfilled') all.push(...r.value)
-    }
-    const deduped = dedupArticles(all)
-      .sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime())
-    console.info(`[newsCache] Total after dedup: ${deduped.length} articles from ${GNEWS_CATEGORIES.length} categories`)
-    return deduped
-  } catch (e) {
-    console.warn('[newsCache] fetchFromGNews unexpected error:', e)
-    return []
-  }
-}
 
 // ─── Public API ───────────────────────────────────────────────────────────────
 
 export interface LoadResult {
   articles:  NewsArticle[]
   source:    'cache' | 'api' | 'empty'
-  cacheAge?: number   // ms since last write
+  cacheAge?: number   // ms since last fetch
 }
 
 /**
- * MAIN ENTRY: load headlines (cache-first, then GNews).
+ * MAIN ENTRY POINT
  *
- * Safety rules:
- *   - Returns cache immediately if fresh (< 24h) — zero network calls
- *   - Module-level `_isFetching` flag prevents any re-entrant fetch
- *   - If called concurrently, second caller awaits the same promise
+ * Call this from LiveRadar's useEffect([]).
+ * Returns cached data immediately if < 24h old (zero network).
+ * Otherwise calls /.netlify/functions/getNews once, saves to localStorage.
+ *
+ * Protected by three layers:
+ *   1. isCacheFresh()     — don't fetch if cache is < 24h
+ *   2. _inFlightPromise   — concurrent callers share the same fetch
+ *   3. _isFetching        — hard lock, blocks StrictMode double-invoke
  */
 export async function loadOrFetchHeadlines(): Promise<LoadResult> {
-  // ── STEP 1: Return fresh cache (no network at all) ──────────────────────────
+  // ── Layer 1: Fresh localStorage cache — no network call ────────────────────
   if (isCacheFresh()) {
     const cached = readCache()!
     const age    = Date.now() - cached.ts
     return { articles: cached.articles, source: 'cache', cacheAge: age }
   }
 
-  // ── STEP 2: If a fetch is already running, wait for it ──────────────────────
+  // ── Layer 2: Reuse an in-flight fetch ───────────────────────────────────────
   if (_inFlightPromise) {
-    console.info('[newsCache] Reusing in-flight fetch promise')
+    console.info('[newsCache] Reusing in-flight request')
     const articles = await _inFlightPromise
     const cached   = readCache()
-    return { articles, source: articles.length > 0 ? 'api' : 'empty', cacheAge: cached ? Date.now() - cached.ts : 0 }
+    return {
+      articles,
+      source:   articles.length > 0 ? 'api' : 'empty',
+      cacheAge: cached ? Date.now() - cached.ts : 0,
+    }
   }
 
-  // ── STEP 3: Hard lock prevents re-entry (StrictMode double-invoke) ──────────
+  // ── Layer 3: Hard lock (StrictMode double-invoke guard) ─────────────────────
   if (_isFetching) {
-    console.info('[newsCache] Already fetching (isFetching lock), serving stale cache or empty')
+    console.info('[newsCache] isFetching=true, serving stale or empty')
     const stale = readCache()
     return stale
       ? { articles: stale.articles, source: 'cache', cacheAge: Date.now() - stale.ts }
       : { articles: [], source: 'empty' }
   }
 
-  // ── STEP 4: Key not configured → stale or empty ─────────────────────────────
-  if (!isGNewsKeyConfigured()) {
-    const stale = readCache()
-    if (stale) {
-      console.warn('[newsCache] Key missing — serving stale cache')
-      return { articles: stale.articles, source: 'cache', cacheAge: Date.now() - stale.ts }
-    }
-    return { articles: [], source: 'empty' }
-  }
-
-  // ── STEP 5: Run fresh fetch ──────────────────────────────────────────────────
+  // ── Fetch from Netlify function ─────────────────────────────────────────────
   _isFetching      = true
-  _inFlightPromise = fetchFromGNews()
+  _inFlightPromise = fetchFromFunction()
 
   try {
     const articles = await _inFlightPromise
+
     if (articles.length > 0) {
       writeCache(articles)
       return { articles, source: 'api', cacheAge: 0 }
     }
-    // GNews returned empty (API error, quota exceeded, etc.)
+
+    // Function returned empty — serve stale cache if available
     const stale = readCache()
-    if (stale) {
-      console.warn('[newsCache] Fresh fetch returned 0 — serving stale cache')
+    if (stale && stale.articles.length > 0) {
+      console.warn('[newsCache] Function returned 0 articles — serving stale cache')
       return { articles: stale.articles, source: 'cache', cacheAge: Date.now() - stale.ts }
     }
+
     return { articles: [], source: 'empty' }
+
   } finally {
     _isFetching      = false
     _inFlightPromise = null
@@ -278,24 +245,28 @@ export async function loadOrFetchHeadlines(): Promise<LoadResult> {
 }
 
 /**
- * Force a fresh fetch, respecting the 10-min cooldown.
+ * Force refresh — respects 10-minute cooldown.
+ * Used by the "Update News" button in LiveRadar.
  */
-export async function forceRefresh(): Promise<{ ok: boolean; message: string; articles: NewsArticle[] }> {
+export async function forceRefresh(): Promise<{
+  ok:       boolean
+  message:  string
+  articles: NewsArticle[]
+}> {
   const cooldown = getCooldownRemaining()
   if (cooldown > 0) {
-    const m = Math.floor(cooldown / 60), s = cooldown % 60
+    const m = Math.floor(cooldown / 60)
+    const s = cooldown % 60
     return {
       ok:       false,
-      message:  `Please wait ${m > 0 ? `${m}m ` : ''}${s}s before refreshing to avoid excessive API usage.`,
+      message:  `Please wait ${m > 0 ? `${m}m ` : ''}${s}s before refreshing.`,
       articles: readCache()?.articles ?? [],
     }
   }
-  if (!isGNewsKeyConfigured()) {
-    return { ok: false, message: 'GNews API key not configured. Add VITE_GNEWS_API_KEY to .env and redeploy.', articles: [] }
-  }
 
   setRefreshTimestamp()
-  // Invalidate cache TTL so loadOrFetchHeadlines does a real fetch
+
+  // Invalidate client cache so loadOrFetchHeadlines fetches fresh data
   try { localStorage.removeItem(LS_TS_KEY) } catch { /* ignore */ }
 
   const result = await loadOrFetchHeadlines()
@@ -303,7 +274,7 @@ export async function forceRefresh(): Promise<{ ok: boolean; message: string; ar
     ok:       result.source === 'api',
     message:  result.source === 'api'
       ? `✅ Updated! ${result.articles.length} fresh articles loaded.`
-      : '⚠ API unavailable — showing cached data.',
+      : '⚠ Could not reach news server — showing cached data.',
     articles: result.articles,
   }
 }

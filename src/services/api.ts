@@ -178,13 +178,9 @@ export async function factCheckQuery(query: string, signal?: AbortSignal): Promi
   }
 }
 
-// ─── API Keys ────────────────────────────────────────────────────────────────
-const GNEWS_API_KEY = import.meta.env.VITE_GNEWS_API_KEY as string
-
-// ─── News Cache (5-min TTL) ───────────────────────────────────────────────────
+// ─── News Cache (5-min TTL for claim-specific search queries) ─────────────────
 interface NewsCacheEntry { articles: NewsArticle[]; ts: number }
-const newsCache    = new Map<string, NewsCacheEntry>()
-const headlineCache: NewsCacheEntry = { articles: [], ts: 0 }
+const newsCache      = new Map<string, NewsCacheEntry>()
 const NEWS_CACHE_TTL = 5 * 60 * 1000 // 5 minutes
 
 // ─── Shared helpers ───────────────────────────────────────────────────────────
@@ -197,8 +193,7 @@ function dedupArticles(articles: NewsArticle[]): NewsArticle[] {
     const titleKey = a.title.toLowerCase().trim().slice(0, 80)
     const urlKey   = a.url.toLowerCase().split('?')[0]
     if (seenTitles.has(titleKey) || seenUrls.has(urlKey)) return false
-    seenTitles.add(titleKey)
-    seenUrls.add(urlKey)
+    seenTitles.add(titleKey); seenUrls.add(urlKey)
     return true
   })
 }
@@ -222,111 +217,52 @@ function safeFetchJson<T>(url: string, timeoutMs: number, signal?: AbortSignal):
     .catch(e => { clearTimeout(tid); throw e })
 }
 
-// ─── SOURCE 1: GNews Search API ───────────────────────────────────────────────
-// CORS-safe: gnews.io allows browser requests.
-// Supports both search and top-headlines modes.
+// ─── NEWS DATA — via Netlify function ONLY ────────────────────────────────────
+//
+// ALL GNews calls go through /.netlify/functions/getNews (server-side).
+// This eliminates CORS errors and 429 rate limits.
+// For claim-specific searches, the headlines cache is searched first;
+// if nothing relevant is found, /.netlify/functions/news?q=<query> is tried.
+//
+// NEVER call https://gnews.io/* directly from the browser.
 
-export async function fetchGNewsSearch(
+/**
+ * Search the getNews headlines cache for articles relevant to a claim query.
+ * Falls back to the Netlify /news?q= endpoint for targeted searches.
+ */
+async function fetchNewsViaNetlify(
   query:  string,
   signal?: AbortSignal
 ): Promise<NewsArticle[]> {
-  const key = GNEWS_API_KEY
-  if (!key || key === 'YOUR_GNEWS_KEY_HERE') return []
-
-  const q   = encodeURIComponent(query.slice(0, 100))
-  const url = `https://gnews.io/api/v4/search?q=${q}&lang=en&country=in&max=10&sortby=publishedAt&apikey=${key}`
-
+  // First: try the /getNews headlines (likely already in localStorage)
   try {
-    interface GNewsResponse {
-      articles?: Array<{
-        title: string; description: string | null; url: string;
-        source: { name: string }; publishedAt: string; image?: string | null
-      }>
+    interface GetNewsResponse { articles?: NewsArticle[]; error?: string }
+    const data = await safeFetchJson<GetNewsResponse>('/.netlify/functions/getNews', 6000, signal)
+    if (data.articles && data.articles.length > 0) {
+      const queryWords = query.toLowerCase().split(/\s+/).filter(w => w.length > 3)
+      const relevant   = data.articles.filter(a => {
+        const text = `${a.title} ${a.description ?? ''}`.toLowerCase()
+        return queryWords.some(w => text.includes(w))
+      })
+      if (relevant.length >= 2) return relevant.slice(0, 10)
     }
-    const data = await safeFetchJson<GNewsResponse>(url, 8000, signal)
-    return (data.articles ?? [])
-      .filter(a => a.title && a.url)
-      .map(a => ({
-        title:       a.title.trim(),
-        description: a.description,
-        url:         a.url,
-        source:      { name: a.source?.name ?? 'GNews' },
-        publishedAt: a.publishedAt,
-        urlToImage:  a.image ?? null,
-      }))
-  } catch (e) {
-    console.warn('[GNews Search] failed:', (e as Error).message)
-    return []
-  }
-}
+  } catch { /* fallthrough to targeted search */ }
 
-export async function fetchGNewsHeadlines(
-  categories: string[] = ['general', 'health', 'technology', 'nation'],
-  signal?: AbortSignal
-): Promise<NewsArticle[]> {
-  const key = GNEWS_API_KEY
-  if (!key || key === 'YOUR_GNEWS_KEY_HERE') return []
-
-  interface GNewsResponse {
-    articles?: Array<{
-      title: string; description: string | null; url: string;
-      source: { name: string }; publishedAt: string; image?: string | null
-    }>
-  }
-
-  const results = await Promise.allSettled(
-    categories.map(cat => {
-      const url = `https://gnews.io/api/v4/top-headlines?category=${cat}&lang=en&country=in&max=10&apikey=${key}`
-      return safeFetchJson<GNewsResponse>(url, 8000, signal)
-    })
-  )
-
-  const all: NewsArticle[] = []
-  for (const r of results) {
-    if (r.status === 'fulfilled') {
-      for (const a of r.value.articles ?? []) {
-        if (!a.title || !a.url) continue
-        all.push({
-          title:       a.title.trim(),
-          description: a.description,
-          url:         a.url,
-          source:      { name: a.source?.name ?? 'GNews' },
-          publishedAt: a.publishedAt,
-          urlToImage:  a.image ?? null,
-        })
-      }
-    }
-  }
-
-  // Only last 24 hours for Live Radar
-  return dedupArticles(sortByDate(all))
-    .filter(a => !olderThanHours(a.publishedAt, 24))
-    .slice(0, 20)
-}
-
-// ─── SOURCE 2: NewsAPI via Netlify Serverless Function ────────────────────────
-// NewsAPI blocks browser requests (CORS / 426 error).
-// The Netlify function at /.netlify/functions/news proxies it server-side.
-
-async function fetchNetlifyNews(
-  query:  string,
-  signal?: AbortSignal
-): Promise<NewsArticle[]> {
+  // Second: targeted search via the /news?q= proxy (NewsAPI server-side)
   try {
     interface NetlifyNewsResponse { articles?: NewsArticle[]; error?: string }
     const q   = encodeURIComponent(query.slice(0, 100))
     const url = `/.netlify/functions/news?q=${q}`
     const data = await safeFetchJson<NetlifyNewsResponse>(url, 8000, signal)
-    if (data.error) console.warn('[Netlify/news]', data.error)
+    if (data.error) console.warn('[fetchNewsViaNetlify]', data.error)
     return data.articles ?? []
   } catch (e) {
-    // Not deployed locally — this is expected in dev
-    console.info('[Netlify/news] not available (local dev):', (e as Error).message)
+    console.info('[fetchNewsViaNetlify] /news endpoint not available (local dev?):', (e as Error).message)
     return []
   }
 }
 
-// ─── SOURCE 3: RSS Feed Fallback ─────────────────────────────────────────────
+// ─── RSS Feed Fallback ────────────────────────────────────────────────────────
 interface RSSFeed { name: string; url: string; tier: number }
 
 const RSS_FEEDS: RSSFeed[] = [
@@ -380,15 +316,9 @@ async function fetchRSSFallback(query: string, signal?: AbortSignal): Promise<Ne
   return dedupArticles(sortByDate(all)).slice(0, 8)
 }
 
-// ─── CENTRAL `fetchNewsData` — Tri-source merger ──────────────────────────────
-//
-// Pipeline:
-//   1. GNews API (frontend, CORS-safe)       — primary
-//   2. Netlify / NewsAPI proxy (server-side) — secondary
-//   Both called in parallel via Promise.all
-//   3. RSS feeds (allorigins proxy)          — fallback if <3 results
-//
-// Returns: deduplicated, sorted-by-date array. Cached 5 minutes.
+// ─── CENTRAL fetchNewsData ────────────────────────────────────────────────────
+// Used by Dashboard + Verdict for claim verification context.
+// NOT used by LiveRadar (which uses newsCache.ts → getNews Netlify function).
 
 export async function fetchNewsData(
   query:  string,
@@ -398,23 +328,13 @@ export async function fetchNewsData(
   const cached = newsCache.get(cacheKey)
   if (cached && Date.now() - cached.ts < NEWS_CACHE_TTL) return cached.articles
 
-  // Parallel: GNews + Netlify/NewsAPI
-  const [gnewsArticles, netlifyArticles] = await Promise.all([
-    fetchGNewsSearch(query, signal).catch(() => [] as NewsArticle[]),
-    fetchNetlifyNews(query, signal).catch(() => [] as NewsArticle[]),
-  ])
+  let merged = await fetchNewsViaNetlify(query, signal).catch(() => [] as NewsArticle[])
 
-  let merged = dedupArticles(sortByDate([...gnewsArticles, ...netlifyArticles]))
-
-  // Prefer last 48h; fall back to any date if insufficient
+  // Prefer last 48h articles
   const recent48 = merged.filter(a => !olderThanHours(a.publishedAt, 48))
-  if (recent48.length >= 2) {
-    merged = recent48.slice(0, 10)
-  } else {
-    merged = merged.slice(0, 10)
-  }
+  merged = (recent48.length >= 2 ? recent48 : merged).slice(0, 10)
 
-  // RSS fallback if still too few
+  // RSS fallback if still < 3 results
   if (merged.length < 3) {
     try {
       const rss = await fetchRSSFallback(query, signal)
@@ -427,8 +347,19 @@ export async function fetchNewsData(
   return merged
 }
 
-// Keep `fetchRelatedNews` as a backward-compatible alias
+// Backward-compatible alias
 export const fetchRelatedNews = fetchNewsData
+
+// fetchGNewsHeadlines is no longer called from the frontend.
+// LiveRadar uses newsCache.ts → /.netlify/functions/getNews instead.
+// Kept as a no-op stub in case any legacy code imports it.
+export async function fetchGNewsHeadlines(): Promise<NewsArticle[]> { return [] }
+export async function fetchGNewsSearch():    Promise<NewsArticle[]> { return [] }
+
+
+
+
+
 
 
 
