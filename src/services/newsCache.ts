@@ -3,21 +3,15 @@
  *
  * Design goals:
  *  - ONE API call per 24 hours (hard TTL stored in localStorage)
- *  - Single global fetch in-flight — duplicate requests reuse same Promise
- *  - Load More: pagination over cached article array (10 per page)
+ *  - Module-level isFetching flag — prevents re-entrant calls even in React StrictMode
+ *  - Single in-flight Promise — concurrent callers get the same result
  *  - Manual refresh gated by 10-min cooldown
- *  - Full article set (up to 100) stored in localStorage for page re-uses
- *
- * Key exported functions:
- *  - loadOrFetchHeadlines()  — used by LiveRadar on mount
- *  - forceRefresh()          — "Update News" button (respects cooldown)
- *  - getCooldownRemaining()  — seconds left before next manual refresh allowed
- *  - isGNewsKeyConfigured()  — boolean for key diagnostics
+ *  - Full article set stored in localStorage
  *
  * localStorage keys:
  *  - FACTLENS_HEADLINES_DATA   : JSON array of NewsArticle[]
- *  - FACTLENS_HEADLINES_TS     : ISO timestamp of last successful fetch
- *  - FACTLENS_LAST_REFRESH_TS  : ISO timestamp of last manual refresh attempt
+ *  - FACTLENS_HEADLINES_TS     : epoch ms of last successful fetch (number as string)
+ *  - FACTLENS_LAST_REFRESH_TS  : epoch ms of last manual refresh attempt
  */
 
 import type { NewsArticle } from './api'
@@ -27,32 +21,38 @@ const LS_DATA_KEY       = 'FACTLENS_HEADLINES_DATA'
 const LS_TS_KEY         = 'FACTLENS_HEADLINES_TS'
 const LS_REFRESH_TS_KEY = 'FACTLENS_LAST_REFRESH_TS'
 
-const DAILY_TTL_MS       = 24 * 60 * 60 * 1000   // 24 hours
-const MANUAL_COOLDOWN_MS =  10 * 60 * 1000         // 10 minutes
+export const DAILY_TTL_MS    = 24 * 60 * 60 * 1000  // 24 hours
+const MANUAL_COOLDOWN_MS     =  10 * 60 * 1000       // 10 minutes
+const GNEWS_CATEGORIES       = ['general', 'nation', 'health', 'technology', 'science']
+const GNEWS_MAX_PER_REQ      = 10
 
-// GNews free tier: max=10 per request.  Fetch 5 categories × 10 = 50 articles.
-const GNEWS_CATEGORIES   = ['general', 'nation', 'health', 'technology', 'science']
-const GNEWS_MAX_PER_REQ  = 10
+// ─── Module-level guards (survive across React re-renders / StrictMode) ───────
+let _isFetching      = false                              // hard lock
+let _inFlightPromise: Promise<NewsArticle[]> | null = null // shared promise
 
-// ─── Singleton in-flight guard ─────────────────────────────────────────────────
-// Prevents duplicate concurrent fetch calls across component re-renders
-let _inFlightPromise: Promise<NewsArticle[]> | null = null
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+// ─── Key access ───────────────────────────────────────────────────────────────
+// ALWAYS log — not just in DEV — so Netlify production logs are visible too
 
 function getKey(): string {
-  const key = import.meta.env.VITE_GNEWS_API_KEY as string | undefined
-  // Debug log to help diagnose Netlify env var issues
-  if (import.meta.env.DEV) {
-    console.log('[newsCache] VITE_GNEWS_API_KEY present:', !!key && key !== 'YOUR_GNEWS_KEY_HERE')
-  }
-  return key ?? ''
+  // Vite requires VITE_ prefix. Never use process.env here.
+  const key = (import.meta.env.VITE_GNEWS_API_KEY ?? '') as string
+
+  // Log on every call in production AND dev to diagnose Netlify env issues
+  console.log(
+    '[newsCache] VITE_GNEWS_API_KEY check →',
+    key ? `present (${key.length} chars, starts: ${key.slice(0, 4)}***)` : 'MISSING or EMPTY'
+  )
+
+  return key
 }
 
 export function isGNewsKeyConfigured(): boolean {
   const key = getKey()
-  return !!key && key !== 'YOUR_GNEWS_KEY_HERE' && key.length > 8
+  // Key must exist, not be the placeholder, and be non-trivially short
+  return typeof key === 'string' && key.length >= 4 && key !== 'YOUR_GNEWS_KEY_HERE'
 }
+
+// ─── localStorage helpers ─────────────────────────────────────────────────────
 
 function readCache(): { articles: NewsArticle[]; ts: number } | null {
   try {
@@ -60,7 +60,8 @@ function readCache(): { articles: NewsArticle[]; ts: number } | null {
     const ts  = localStorage.getItem(LS_TS_KEY)
     if (!raw || !ts) return null
     const articles = JSON.parse(raw) as NewsArticle[]
-    return { articles, ts: new Date(ts).getTime() }
+    if (!Array.isArray(articles) || articles.length === 0) return null
+    return { articles, ts: Number(ts) }   // stored as epoch ms number
   } catch {
     return null
   }
@@ -69,25 +70,27 @@ function readCache(): { articles: NewsArticle[]; ts: number } | null {
 function writeCache(articles: NewsArticle[]): void {
   try {
     localStorage.setItem(LS_DATA_KEY, JSON.stringify(articles))
-    localStorage.setItem(LS_TS_KEY, new Date().toISOString())
+    localStorage.setItem(LS_TS_KEY, String(Date.now()))  // epoch ms — unambiguous
+    console.info(`[newsCache] Wrote ${articles.length} articles to localStorage`)
   } catch (e) {
-    // Quota exceeded — silently continue (cache is optional)
-    console.warn('[newsCache] localStorage write failed:', e)
+    console.warn('[newsCache] localStorage write failed (quota?):', e)
   }
 }
 
-function isCacheFresh(): boolean {
+export function isCacheFresh(): boolean {
   const cached = readCache()
-  if (!cached || cached.articles.length === 0) return false
-  return (Date.now() - cached.ts) < DAILY_TTL_MS
+  if (!cached) return false
+  const age = Date.now() - cached.ts
+  console.info(`[newsCache] Cache age: ${Math.round(age / 60000)}min (TTL 24h)`)
+  return age < DAILY_TTL_MS
 }
 
-/** Returns seconds remaining on manual refresh cooldown (0 = ready) */
+/** Seconds left before next manual refresh is allowed (0 = ready now) */
 export function getCooldownRemaining(): number {
   try {
     const raw = localStorage.getItem(LS_REFRESH_TS_KEY)
     if (!raw) return 0
-    const elapsed = Date.now() - new Date(raw).getTime()
+    const elapsed   = Date.now() - Number(raw)
     const remaining = MANUAL_COOLDOWN_MS - elapsed
     return remaining > 0 ? Math.ceil(remaining / 1000) : 0
   } catch {
@@ -96,47 +99,51 @@ export function getCooldownRemaining(): number {
 }
 
 function setRefreshTimestamp(): void {
+  try { localStorage.setItem(LS_REFRESH_TS_KEY, String(Date.now())) } catch { /* ignore */ }
+}
+
+export function getLastFetchedAt(): string | null {
   try {
-    localStorage.setItem(LS_REFRESH_TS_KEY, new Date().toISOString())
+    const ts = localStorage.getItem(LS_TS_KEY)
+    if (!ts) return null
+    return new Date(Number(ts)).toISOString()
+  } catch { return null }
+}
+
+export function clearNewsCache(): void {
+  try {
+    localStorage.removeItem(LS_DATA_KEY)
+    localStorage.removeItem(LS_TS_KEY)
+    localStorage.removeItem(LS_REFRESH_TS_KEY)
+    console.info('[newsCache] Cache cleared')
   } catch { /* ignore */ }
 }
 
-// ─── Core fetch — hits GNews API ─────────────────────────────────────────────
+// ─── GNews fetch ──────────────────────────────────────────────────────────────
 
 interface GNewsRawArticle {
-  title: string
-  description: string | null
-  url: string
-  source: { name: string }
-  publishedAt: string
-  image?: string | null
+  title: string; description: string | null; url: string
+  source: { name: string }; publishedAt: string; image?: string | null
 }
+interface GNewsResponse { articles?: GNewsRawArticle[]; errors?: string[] }
 
-interface GNewsResponse {
-  articles?: GNewsRawArticle[]
-  errors?: string[]
-}
-
-async function fetchOneCategory(
-  category: string,
-  key: string,
-  signal: AbortSignal
-): Promise<NewsArticle[]> {
+async function fetchOneCategory(category: string, key: string): Promise<NewsArticle[]> {
   const url = `https://gnews.io/api/v4/top-headlines?category=${category}&lang=en&country=in&max=${GNEWS_MAX_PER_REQ}&apikey=${key}`
   const ctrl = new AbortController()
-  const tid  = setTimeout(() => ctrl.abort(), 10_000)
-  signal.addEventListener('abort', () => ctrl.abort(), { once: true })
+  const tid  = setTimeout(() => ctrl.abort(), 12_000)  // 12s per category
 
   try {
-    const res  = await fetch(url, { signal: ctrl.signal })
+    const res = await fetch(url, { signal: ctrl.signal })
     clearTimeout(tid)
     if (!res.ok) {
-      console.warn(`[GNews] category=${category} HTTP ${res.status}`)
+      console.warn(`[GNews] category=${category} → HTTP ${res.status}`)
       return []
     }
     const data = await res.json() as GNewsResponse
-    return (data.articles ?? [])
-      .filter(a => a.title && a.url)
+    const raw  = data.articles ?? []
+    console.info(`[GNews] category=${category} → ${raw.length} articles`)
+    return raw
+      .filter(a => a.title && a.url && !a.title.includes('[Removed]'))
       .map(a => ({
         title:       a.title.trim(),
         description: a.description ?? null,
@@ -147,102 +154,108 @@ async function fetchOneCategory(
       }))
   } catch (e) {
     clearTimeout(tid)
-    if ((e as Error).name !== 'AbortError') {
-      console.warn(`[GNews] category=${category} failed:`, (e as Error).message)
+    const err = e as Error
+    if (err.name !== 'AbortError') {
+      console.warn(`[GNews] category=${category} failed:`, err.message)
     }
     return []
   }
 }
 
-function dedupByUrl(articles: NewsArticle[]): NewsArticle[] {
+function dedupArticles(articles: NewsArticle[]): NewsArticle[] {
   const seenUrls   = new Set<string>()
   const seenTitles = new Set<string>()
   return articles.filter(a => {
-    const urlKey   = a.url.toLowerCase().split('?')[0]
-    const titleKey = a.title.toLowerCase().trim().slice(0, 80)
-    if (seenUrls.has(urlKey) || seenTitles.has(titleKey)) return false
-    seenUrls.add(urlKey)
-    seenTitles.add(titleKey)
+    const uk = a.url.toLowerCase().split('?')[0]
+    const tk = a.title.toLowerCase().trim().slice(0, 90)
+    if (seenUrls.has(uk) || seenTitles.has(tk)) return false
+    seenUrls.add(uk); seenTitles.add(tk)
     return true
   })
 }
 
 /**
- * Fetch up to GNEWS_CATEGORIES.length × GNEWS_MAX_PER_REQ articles
- * across all categories in parallel.
+ * Core fetch — calls GNews for all categories in parallel.
+ * Protected by _isFetching flag so it is never re-entered.
  */
 async function fetchFromGNews(): Promise<NewsArticle[]> {
   const key = getKey()
   if (!isGNewsKeyConfigured()) {
-    console.warn('[newsCache] GNews API key not configured — skipping fetch')
+    console.warn('[newsCache] fetchFromGNews: key not configured, aborting')
     return []
   }
 
-  const ctrl = new AbortController()
-  const globalTimeout = setTimeout(() => ctrl.abort(), 20_000) // 20s global timeout
-
   try {
     const results = await Promise.allSettled(
-      GNEWS_CATEGORIES.map(cat => fetchOneCategory(cat, key, ctrl.signal))
+      GNEWS_CATEGORIES.map(cat => fetchOneCategory(cat, key))
     )
-    clearTimeout(globalTimeout)
-
     const all: NewsArticle[] = []
     for (const r of results) {
       if (r.status === 'fulfilled') all.push(...r.value)
     }
-
-    const deduped = dedupByUrl(all)
+    const deduped = dedupArticles(all)
       .sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime())
-
-    console.info(`[newsCache] Fetched ${deduped.length} articles from GNews (${GNEWS_CATEGORIES.length} categories)`)
+    console.info(`[newsCache] Total after dedup: ${deduped.length} articles from ${GNEWS_CATEGORIES.length} categories`)
     return deduped
   } catch (e) {
-    clearTimeout(globalTimeout)
-    console.warn('[newsCache] GNews fetch failed:', e)
+    console.warn('[newsCache] fetchFromGNews unexpected error:', e)
     return []
   }
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
 
-/**
- * Load headlines from cache if fresh (< 24h), otherwise fetch from GNews.
- * Concurrent calls share the same in-flight Promise — no duplicate requests.
- *
- * @returns { articles, source, cacheAge }
- */
-export async function loadOrFetchHeadlines(): Promise<{
+export interface LoadResult {
   articles:  NewsArticle[]
   source:    'cache' | 'api' | 'empty'
-  cacheAge?: number   // ms since last fetch (useful for "Updated X ago" display)
-}> {
-  // ── 1. Return fresh cache immediately (no network call) ──────────────────────
+  cacheAge?: number   // ms since last write
+}
+
+/**
+ * MAIN ENTRY: load headlines (cache-first, then GNews).
+ *
+ * Safety rules:
+ *   - Returns cache immediately if fresh (< 24h) — zero network calls
+ *   - Module-level `_isFetching` flag prevents any re-entrant fetch
+ *   - If called concurrently, second caller awaits the same promise
+ */
+export async function loadOrFetchHeadlines(): Promise<LoadResult> {
+  // ── STEP 1: Return fresh cache (no network at all) ──────────────────────────
   if (isCacheFresh()) {
     const cached = readCache()!
     const age    = Date.now() - cached.ts
-    console.info(`[newsCache] Serving ${cached.articles.length} articles from cache (${Math.round(age / 3600000)}h old)`)
     return { articles: cached.articles, source: 'cache', cacheAge: age }
   }
 
-  // ── 2. Reuse an already-running fetch (singleton guard) ──────────────────────
+  // ── STEP 2: If a fetch is already running, wait for it ──────────────────────
   if (_inFlightPromise) {
+    console.info('[newsCache] Reusing in-flight fetch promise')
     const articles = await _inFlightPromise
     const cached   = readCache()
     return { articles, source: articles.length > 0 ? 'api' : 'empty', cacheAge: cached ? Date.now() - cached.ts : 0 }
   }
 
-  // ── 3. GNews key not available → try stale cache then give up ────────────────
+  // ── STEP 3: Hard lock prevents re-entry (StrictMode double-invoke) ──────────
+  if (_isFetching) {
+    console.info('[newsCache] Already fetching (isFetching lock), serving stale cache or empty')
+    const stale = readCache()
+    return stale
+      ? { articles: stale.articles, source: 'cache', cacheAge: Date.now() - stale.ts }
+      : { articles: [], source: 'empty' }
+  }
+
+  // ── STEP 4: Key not configured → stale or empty ─────────────────────────────
   if (!isGNewsKeyConfigured()) {
     const stale = readCache()
-    if (stale && stale.articles.length > 0) {
-      console.warn('[newsCache] GNews key missing — serving stale cache')
+    if (stale) {
+      console.warn('[newsCache] Key missing — serving stale cache')
       return { articles: stale.articles, source: 'cache', cacheAge: Date.now() - stale.ts }
     }
     return { articles: [], source: 'empty' }
   }
 
-  // ── 4. Fetch fresh data ───────────────────────────────────────────────────────
+  // ── STEP 5: Run fresh fetch ──────────────────────────────────────────────────
+  _isFetching      = true
   _inFlightPromise = fetchFromGNews()
 
   try {
@@ -251,74 +264,46 @@ export async function loadOrFetchHeadlines(): Promise<{
       writeCache(articles)
       return { articles, source: 'api', cacheAge: 0 }
     }
-    // Fetch returned empty (API error) → serve stale cache if available
+    // GNews returned empty (API error, quota exceeded, etc.)
     const stale = readCache()
-    if (stale && stale.articles.length > 0) {
-      console.warn('[newsCache] Fresh fetch empty — serving stale cache')
+    if (stale) {
+      console.warn('[newsCache] Fresh fetch returned 0 — serving stale cache')
       return { articles: stale.articles, source: 'cache', cacheAge: Date.now() - stale.ts }
     }
     return { articles: [], source: 'empty' }
   } finally {
+    _isFetching      = false
     _inFlightPromise = null
   }
 }
 
 /**
- * Force a fresh fetch — respects the 10-minute cooldown.
- *
- * @returns { ok, message, articles }
+ * Force a fresh fetch, respecting the 10-min cooldown.
  */
-export async function forceRefresh(): Promise<{
-  ok:       boolean
-  message:  string
-  articles: NewsArticle[]
-}> {
+export async function forceRefresh(): Promise<{ ok: boolean; message: string; articles: NewsArticle[] }> {
   const cooldown = getCooldownRemaining()
   if (cooldown > 0) {
-    const mins = Math.ceil(cooldown / 60)
-    const secs = cooldown % 60
-    const label = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`
+    const m = Math.floor(cooldown / 60), s = cooldown % 60
     return {
       ok:       false,
-      message:  `Please wait ${label} before refreshing to avoid excessive API usage.`,
+      message:  `Please wait ${m > 0 ? `${m}m ` : ''}${s}s before refreshing to avoid excessive API usage.`,
       articles: readCache()?.articles ?? [],
     }
   }
-
   if (!isGNewsKeyConfigured()) {
-    return { ok: false, message: 'GNews API key not configured.', articles: [] }
+    return { ok: false, message: 'GNews API key not configured. Add VITE_GNEWS_API_KEY to .env and redeploy.', articles: [] }
   }
 
   setRefreshTimestamp()
-
-  // Invalidate cache so next loadOrFetchHeadlines does a real fetch
+  // Invalidate cache TTL so loadOrFetchHeadlines does a real fetch
   try { localStorage.removeItem(LS_TS_KEY) } catch { /* ignore */ }
 
-  const { articles, source } = await loadOrFetchHeadlines()
+  const result = await loadOrFetchHeadlines()
   return {
-    ok:       source === 'api',
-    message:  source === 'api'
-      ? `Updated! Loaded ${articles.length} fresh articles.`
-      : 'API unavailable — showing cached data.',
-    articles,
+    ok:       result.source === 'api',
+    message:  result.source === 'api'
+      ? `✅ Updated! ${result.articles.length} fresh articles loaded.`
+      : '⚠ API unavailable — showing cached data.',
+    articles: result.articles,
   }
-}
-
-/**
- * Returns the ISO timestamp (or null) of when headlines were last fetched.
- */
-export function getLastFetchedAt(): string | null {
-  try { return localStorage.getItem(LS_TS_KEY) } catch { return null }
-}
-
-/**
- * Clear all cached news data (useful for debugging).
- */
-export function clearNewsCache(): void {
-  try {
-    localStorage.removeItem(LS_DATA_KEY)
-    localStorage.removeItem(LS_TS_KEY)
-    localStorage.removeItem(LS_REFRESH_TS_KEY)
-    console.info('[newsCache] Cache cleared')
-  } catch { /* ignore */ }
 }

@@ -10,7 +10,7 @@
  *  - India Map: dynamic hotspots from article location extraction
  */
 
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useVerify } from '../context/VerifyContext'
 import {
@@ -19,7 +19,7 @@ import {
 } from '../services/api'
 import {
   loadOrFetchHeadlines, forceRefresh, getCooldownRemaining,
-  getLastFetchedAt, isGNewsKeyConfigured,
+  getLastFetchedAt, isGNewsKeyConfigured, DAILY_TTL_MS,
 } from '../services/newsCache'
 import { runFactEngine } from '../services/factEngine'
 import type { NewsArticle, FactCheckClaim } from '../services/api'
@@ -138,7 +138,6 @@ export default function LiveRadar() {
 
   // Full cached dataset
   const [allArticles,   setAllArticles]   = useState<NewsArticle[]>([])
-  const [hotspots,      setHotspots]      = useState<MapHotspot[]>([])
   const [loadingFeed,   setLoadingFeed]   = useState(true)
   const [dataSource,    setDataSource]    = useState<'cache' | 'api' | 'empty'>('empty')
   const [cacheAgeMs,    setCacheAgeMs]    = useState<number>(0)
@@ -156,6 +155,9 @@ export default function LiveRadar() {
   const [isRefreshing,   setIsRefreshing]   = useState(false)
   const cooldownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
+  // Guard: prevent double-fetch even in React StrictMode double-invocation
+  const isFetchingRef = useRef(false)
+
   // Verify state
   const [verifyingUrl, setVerifyingUrl] = useState<string | null>(null)
 
@@ -166,8 +168,8 @@ export default function LiveRadar() {
     return () => clearInterval(t)
   }, [])
 
-  // Cooldown countdown timer
-  const startCooldownTimer = useCallback(() => {
+  // Stable cooldown timer starter (ref-based so it doesn't affect dep arrays)
+  const cooldownTimerFn = useCallback(() => {
     if (cooldownTimerRef.current) clearInterval(cooldownTimerRef.current)
     cooldownTimerRef.current = setInterval(() => {
       const rem = getCooldownRemaining()
@@ -177,28 +179,31 @@ export default function LiveRadar() {
         cooldownTimerRef.current = null
       }
     }, 1000)
-  }, [])
+  }, []) // stable — no deps
 
   // Trending fact-check fallback (when GNews key not configured)
-  const [trending,  setTrending]  = useState<FactCheckClaim[]>([])
+  const [trending,   setTrending]   = useState<FactCheckClaim[]>([])
   const [gnewsReady, setGnewsReady] = useState(true)
 
-  // ── On mount: load cache or fetch ──────────────────────────────────────────
+  // ── On mount: load cache or fetch — runs EXACTLY ONCE ─────────────────────
   useEffect(() => {
+    // StrictMode guard: if this effect fires a second time before first finishes
+    if (isFetchingRef.current) return
+    isFetchingRef.current = true
+
     const configured = isGNewsKeyConfigured()
     setGnewsReady(configured)
-
     setLoadingFeed(true)
+
     loadOrFetchHeadlines()
       .then(({ articles, source, cacheAge }) => {
         if (articles.length > 0) {
           setAllArticles(articles)
-          setHotspots(extractHotspotsFromArticles(articles))
           setDataSource(source)
           setCacheAgeMs(cacheAge ?? 0)
           setLastFetchedAt(getLastFetchedAt())
         } else if (!configured) {
-          // GNews not configured → fall back to fact-check trending
+          // GNews not configured → fall back to fact-check trending claims
           fetchTrendingIndiaTopics()
             .then(fc => setTrending(fc))
             .catch(() => {})
@@ -206,15 +211,18 @@ export default function LiveRadar() {
       })
       .catch(e => console.warn('[LiveRadar] load failed:', e))
       .finally(() => {
+        isFetchingRef.current = false
         setLoadingFeed(false)
-        setCooldownSecs(getCooldownRemaining())
-        if (getCooldownRemaining() > 0) startCooldownTimer()
+        const rem = getCooldownRemaining()
+        setCooldownSecs(rem)
+        if (rem > 0) cooldownTimerFn()
       })
 
     return () => {
       if (cooldownTimerRef.current) clearInterval(cooldownTimerRef.current)
     }
-  }, [startCooldownTimer])
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []) // ← EMPTY [] — load ONCE on mount, never re-run
 
   // ── Manual refresh ─────────────────────────────────────────────────────────
   const handleUpdateNews = useCallback(async () => {
@@ -224,35 +232,38 @@ export default function LiveRadar() {
 
     const result = await forceRefresh()
     if (result.ok && result.articles.length > 0) {
-      setAllArticles(result.articles)
-      setHotspots(extractHotspotsFromArticles(result.articles))
+      setAllArticles(result.articles)   // hotspots auto-update via useMemo
       setDataSource('api')
       setCacheAgeMs(0)
       setLastFetchedAt(getLastFetchedAt())
-      setVisibleCount(PAGE_SIZE) // reset pagination
+      setVisibleCount(PAGE_SIZE)
     }
     setRefreshMsg({ ok: result.ok, text: result.message })
-    setCooldownSecs(getCooldownRemaining())
-    if (getCooldownRemaining() > 0) startCooldownTimer()
+    const rem = getCooldownRemaining()
+    setCooldownSecs(rem)
+    if (rem > 0) cooldownTimerFn()
     setIsRefreshing(false)
-
-    // Auto-clear message after 5 seconds
     setTimeout(() => setRefreshMsg(null), 5_000)
-  }, [isRefreshing, startCooldownTimer])
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isRefreshing, cooldownTimerFn])
 
-  // ── Filtered + paginated data ──────────────────────────────────────────────
-  const filteredArticles = sourceFilter === 'All Sources'
-    ? allArticles
-    : allArticles.filter(a =>
-        a.source.name.toLowerCase().includes(sourceFilter.toLowerCase())
-      )
+
+  // ── Derived data via useMemo ───────────────────────────────────────────────
+
+  // Map hotspots derived from articles — auto-updates only when articles change
+  const hotspots = useMemo(() => extractHotspotsFromArticles(allArticles), [allArticles])
+
+  const filteredArticles = useMemo(
+    () => sourceFilter === 'All Sources'
+      ? allArticles
+      : allArticles.filter(a => a.source.name.toLowerCase().includes(sourceFilter.toLowerCase())),
+    [allArticles, sourceFilter]
+  )
 
   const visibleArticles = filteredArticles.slice(0, visibleCount)
   const hasMore         = visibleCount < filteredArticles.length
 
-  // Build "cards" with computed fields
-  const cards = visibleArticles.map(a => ({
-    article:     a,
+  const cards = useMemo(() => visibleArticles.map(a => ({
     headline:    a.title,
     source:      a.source.name,
     url:         a.url,
@@ -260,14 +271,13 @@ export default function LiveRadar() {
     viralScore:  computeViralScore(a),
     impressions: formatImpressions(computeViralScore(a)),
     ago:         timeAgo(a.publishedAt),
-  }))
+    verdict:     'UNCERTAIN' as keyof typeof VERDICT_STYLE,
+  })), [visibleCount, filteredArticles]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Fallback cards from trending fact-checks
-  const fallbackCards = trending.map((c, i) => {
-    const review = c.claimReview[0]
+  const fallbackCards = useMemo(() => trending.map((c, i) => {
+    const review     = c.claimReview[0]
     const rawVerdict = review ? ratingToVerdict(review.textualRating) : 'UNCERTAIN'
     return {
-      article:     null as NewsArticle | null,
       headline:    c.text.slice(0, 140),
       source:      review?.publisher.name ?? 'Fact Checker',
       url:         review?.url ?? '#',
@@ -277,11 +287,11 @@ export default function LiveRadar() {
       ago:         'recent',
       verdict:     rawVerdict as keyof typeof VERDICT_STYLE,
     }
-  })
+  }), [trending])
 
-  const displayCards = cards.length > 0
-    ? cards.map(c => ({ ...c, verdict: 'UNCERTAIN' as keyof typeof VERDICT_STYLE }))
-    : fallbackCards
+  const displayCards = cards.length > 0 ? cards : fallbackCards
+
+
 
   // ── Verify article ─────────────────────────────────────────────────────────
   const handleVerify = useCallback(async (url: string, headline: string, sourceName: string) => {
@@ -745,4 +755,4 @@ export default function LiveRadar() {
 }
 
 // Expose the 24h TTL constant for stale detection in the JSX above
-const DAILY_TTL = 24 * 60 * 60 * 1000
+const DAILY_TTL = DAILY_TTL_MS
