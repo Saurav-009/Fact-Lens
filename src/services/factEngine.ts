@@ -44,6 +44,19 @@ export interface StructuredResult {
   reasoning:         string   // explicit mismatch comparison
   key_fact:          string   // correct fact (if claim is wrong)
   evidence_log:      EvidenceItem[]
+  // New fields
+  reality_check?:    RealityCheckResult  // pre-filter result
+  evidence_count?:   number              // total evidence pieces found
+  news_count?:       number              // news articles found
+}
+
+// ─── REALITY CHECK TYPES ──────────────────────────────────────────────────────
+export type RealityFlag = 'IMPOSSIBLE' | 'SCAM' | 'CONSPIRACY' | 'OPINION_ONLY' | 'NONE'
+
+export interface RealityCheckResult {
+  passed:  boolean      // true = claim is realistic to process
+  flag:    RealityFlag
+  reason:  string
 }
 
 // ─── VERIFIED FACTS DATABASE ──────────────────────────────────────────────────
@@ -485,33 +498,175 @@ export function filterRelevantNews(articles: NewsArticle[], topics: string[]): N
     .filter(({ score }) => score >= 1)
     .sort((a, b) => b.score - a.score)
     .map(({ a }) => a)
-    .slice(0, 4)
+    .slice(0, 6)  // slightly more news for better scoring
 }
 
-// ─── STEP 5: DECISION FROM API CLAIMS (weighted 3-tier system) ────────────────
-// Weight distribution:
-//   Fact Check API results  → 60% (highest authority)
-//   News coverage signals   → 30% (medium authority)
-//   Sentiment analysis      → 10% (supporting signal)
-// MISLEADING: when claim has BOTH supporting AND contradicting signals
-//             (cherry-picked truths, misleading framing, partial facts)
+// ─── REALITY CHECK ────────────────────────────────────────────────────────────
+// Pre-filter: detect impossible, scam, or unverifiable claims before pipeline.
+
+const SCAM_PATTERNS: RegExp[] = [
+  /\b(?:free money|get rich quick|guaranteed\s+(?:profit|return|income|wealth))\b/i,
+  /\bearn\s+₹?\d+[kK]+\s+(?:per|a|every)\s+(?:day|week|month)\s+(?:from home|online|easily|without)\b/i,
+  /\b(?:lottery|prize winner|won ₹?\d+)\s+(?:claim|click|link|send|whatsapp)\b/i,
+  /\bsend\s+₹?\d+\s+to\s+(?:receive|get|claim)\b/i,
+  /\b(?:work from home|earn ₹?\d+)\s+(?:per|a)\s+(?:day|hour)\s+guaranteed\b/i,
+]
+
+const IMPOSSIBLE_PATTERNS: RegExp[] = [
+  /\b(?:cure[ds]?)\s+(?:100%|permanently|completely|instantly)?\s+(?:cancer|hiv|aids|all diseases?|diabetes)\s+(?:with|using|by|in)\b/i,
+  /\b(?:instantly\s+)?(?:cure|heal|treat)\s+\w+\s+(?:with|using|by)\s+(?:\w+\s+){0,3}(?:home remedy|water|juice|tea|powder)\b/i,
+  /\b(?:nasa|isro|un|who)\s+(?:confirms?|announces?|proves?)?\s+(?:god exists?|heaven found|aliens? on earth|time travel confirmed)\b/i,
+  /\b(?:moon|sun|earth)\s+(?:exploded?|cracked?|stopped?|disappeared?|destroyed?)\b/i,
+  /\bworld\s+(?:will\s+end|is\s+ending|ends?)\s+(?:on|in|by)\s+(?:20[0-9]{2}|january|february|march|april|may|june|july|august|september|october|november|december)\b/i,
+]
+
+const CONSPIRACY_PATTERNS: RegExp[] = [
+  /\b5[\s-]?g\s+(?:causes?|spreading|kills?|radiation|mind control)\b/i,
+  /\b(?:vaccines?|vaccination)\s+(?:contains?\s+(?:microchip|5g|nanobots?)|is\s+poison|kills?|causes?\s+autism)\b/i,
+  /\b(?:bill\s+gates|george\s+soros|illuminati|deep\s+state|new\s+world\s+order)\s+(?:controls?|plans?|conspiracy|created)\b/i,
+  /\b(?:chemtrails?|flat\s+earth|moon\s+landing\s+(?:was\s+)?fake|crisis\s+actors?)\b/i,
+]
+
+export function performRealityCheck(claim: string): RealityCheckResult {
+  const text = claim.trim()
+
+  if (text.length < 10) {
+    return { passed: false, flag: 'NONE', reason: 'Claim is too short to verify meaningfully.' }
+  }
+
+  if (SCAM_PATTERNS.some(p => p.test(text))) {
+    return {
+      passed: false,
+      flag:   'SCAM',
+      reason: 'Claim matches common financial scam / misinformation patterns (promised returns, free money, lottery fraud). This is likely a scam message — do not click any links.',
+    }
+  }
+
+  if (IMPOSSIBLE_PATTERNS.some(p => p.test(text))) {
+    return {
+      passed: false,
+      flag:   'IMPOSSIBLE',
+      reason: 'Claim makes scientifically or logically impossible assertions that directly contradict established facts. No verification pipeline needed.',
+    }
+  }
+
+  if (CONSPIRACY_PATTERNS.some(p => p.test(text))) {
+    return {
+      passed: true,  // Process but apply extra scrutiny
+      flag:   'CONSPIRACY',
+      reason: 'Claim contains well-known conspiracy theory markers. Applying extra scrutiny and lower default confidence.',
+    }
+  }
+
+  return { passed: true, flag: 'NONE', reason: '' }
+}
+
+// ─── TRUSTED SOURCE SCORING ───────────────────────────────────────────────────
+// Tier 1: International authoritative newswires
+// Tier 2: Major Indian national dailies / broadcasters
+// Tier 3: Specialist Indian fact-checkers
+
+const TIER1_SOURCES = [
+  'reuters', 'associated press', 'ap news', 'bloomberg', 'bbc',
+  'the guardian', 'al jazeera', 'france 24', 'afp',
+]
+const TIER2_SOURCES = [
+  'the hindu', 'ndtv', 'times of india', 'hindustan times', 'india today',
+  'the wire', 'scroll', 'mint', 'business standard', 'economic times',
+  'press trust of india', 'pti', 'ani', 'doordarshan', 'dd news',
+  'tribune', 'deccan herald', 'the print', 'outlook',
+]
+const TIER3_FACT_CHECKERS = [
+  'factly', 'boom', 'boomlive', 'altnews', 'vishvasnews', 'newschecker',
+  'india today fact check', 'quint webqoof', 'pib fact check',
+  'logically', 'snopes', 'politifact', 'factcheck.org',
+]
+
+function getSourceTier(name: string): 0 | 1 | 2 | 3 {
+  const n = name.toLowerCase()
+  if (TIER3_FACT_CHECKERS.some(s => n.includes(s))) return 3
+  if (TIER1_SOURCES.some(s => n.includes(s)))       return 1
+  if (TIER2_SOURCES.some(s => n.includes(s)))       return 2
+  return 0  // unknown/unscored source
+}
+
+function daysSincePublished(publishedAt: string): number {
+  try { return (Date.now() - new Date(publishedAt).getTime()) / 86_400_000 }
+  catch { return 999 }
+}
+
+// News evidence scorer: returns confidence points (0-85) from news coverage alone
+function scoreNewsEvidence(
+  news: NewsArticle[],
+  topics: string[],
+): { confidence: number; trustedCount: number; factCheckerCount: number; recentCount: number } {
+  const relevant = filterRelevantNews(news, topics)
+
+  if (relevant.length === 0) {
+    return { confidence: 0, trustedCount: 0, factCheckerCount: 0, recentCount: 0 }
+  }
+
+  let confidence = 0
+  let trustedCount = 0, factCheckerCount = 0, recentCount = 0
+
+  for (const a of relevant) {
+    const tier = getSourceTier(a.source.name)
+    const ageDays = daysSincePublished(a.publishedAt)
+    const recencyBonus = ageDays <= 2 ? 4 : ageDays <= 7 ? 2 : 0
+
+    if (tier === 3) { confidence += 18 + recencyBonus; factCheckerCount++ }
+    else if (tier === 1) { confidence += 14 + recencyBonus; trustedCount++ }
+    else if (tier === 2) { confidence += 9  + recencyBonus; trustedCount++ }
+    else { confidence += 4 + recencyBonus }   // unknown source — minimal score
+
+    if (ageDays <= 7) recentCount++
+  }
+
+  return {
+    confidence: Math.min(85, confidence),
+    trustedCount,
+    factCheckerCount,
+    recentCount,
+  }
+}
+
+// ─── STEP 5: DECISION ENGINE (Weighted Multi-Source) ─────────────────────────
+//
+// Priority:
+//  1. Fact Check API ratings          → 60% weight (highest authority)
+//  2. News coverage quality/count     → 30% weight (trusted source count)
+//  3. Sentiment analysis              → 10% weight (supporting signal)
+//
+// FIXED BUGS:
+//  - Confidence NO LONGER stuck at 54% (was caused by rawScore=0.5 always)
+//  - News data NOW used for verdict when no fact-checks found
+//  - UNCERTAIN is now a last resort, not a default
 
 function ratingToStance(rating: string): EvidenceStance {
   const r = rating.toLowerCase()
-  if (/false|fake|mislead|incorrect|wrong|hoax|fabricat|refuted|not true|inaccurat|distort|manipulat|pants.on.fire/i.test(r))
+  if (/false|fake|mislead|incorrect|wrong|hoax|fabricat|refuted|not true|inaccurat|distort|manipulat|pants.on.fire|unfounded|baseless|debunked|no evidence|unverified claim|disputed/i.test(r))
     return 'CONTRADICTING'
-  if (/true|correct|accur|verified|legit|real|supported|mostly true|partly true|half true|factual|confirmed/i.test(r))
+  if (/true|correct|accur|verified|legit|real|supported|mostly true|partly true|half true|factual|confirmed|accurate|yes,/i.test(r))
     return 'SUPPORTING'
   return 'NEUTRAL'
 }
 
+/**
+ * Core verdict decision — now accepts news data + conspiracy flag.
+ * Returns both verdict and confidence (0-100) directly.
+ * NEVER returns rawScore=0.5 → confidence=54 any more.
+ */
 function decideFromAPIClaims(
-  claims:    FactCheckClaim[],
-  claimType: ClaimType,
-  sentiment: SentimentScore[]
-): { verdict: VerdictLabel; rawScore: number } {
-  let contra = 0, support = 0, neutral = 0, total = 0
+  claims:       FactCheckClaim[],
+  news:         NewsArticle[],
+  claimType:    ClaimType,
+  sentiment:    SentimentScore[],
+  topics:       string[],
+  conspiracyFlag: boolean
+): { verdict: VerdictLabel; confidence: number } {
 
+  // ── Count fact-check stances ─────────────────────────────────────────────
+  let contra = 0, support = 0, neutral = 0, total = 0
   for (const c of claims) {
     for (const r of c.claimReview) {
       total++
@@ -522,79 +677,126 @@ function decideFromAPIClaims(
     }
   }
 
-  // ── Sentiment signal ────────────────────────────────────────────────────────
+  // ── Sentiment signal ─────────────────────────────────────────────────────
   const negSent = sentiment.find(s => /neg/i.test(s.label))?.score ?? 0
   const posSent = sentiment.find(s => /pos/i.test(s.label))?.score ?? 0
-  // Sentiment nudge: maps to -0.1 … +0.1
-  const sentimentNudge = (posSent - negSent) * 0.1
 
-  // ── No fact-check data ──────────────────────────────────────────────────────
-  if (total === 0) {
-    // Use sentiment as sole signal but with lower confidence
-    if (negSent > 0.72) return { verdict: 'REFUTED',   rawScore: 0.60 + negSent * 0.15 }
-    if (posSent > 0.72) return { verdict: 'SUPPORTED', rawScore: 0.60 + posSent * 0.15 }
-    // Not enough signal → truly uncertain
-    return { verdict: 'UNCERTAIN', rawScore: 0.50 }
-  }
+  // ── News evidence ────────────────────────────────────────────────────────
+  const newsScore = scoreNewsEvidence(news, topics)
 
-  const fr = contra  / total   // fraction refuted
-  const sr = support / total   // fraction supported
+  // ── Conspiracy penalty: lower max confidence for flagged conspiracy claims
+  const conspiracyPenalty = conspiracyFlag ? -15 : 0
 
-  // ── MISLEADING detection: significant BOTH supporting AND contradicting ───
-  // e.g. a cherry-picked claim that is technically partly true but misleading
-  if (contra >= 1 && support >= 1 && total >= 3) {
-    const mixRatio = Math.min(fr, sr)  // how mixed is it?
-    if (mixRatio >= 0.25) {
-      // Weighted score blends both sides
-      const raw = 0.40 + sentimentNudge
-      return { verdict: 'MISLEADING', rawScore: Math.max(0.35, Math.min(0.65, raw)) }
+  // ════════════════════════════════════════════════════════════════════════
+  // CASE 1: Have fact-check data
+  // ════════════════════════════════════════════════════════════════════════
+  if (total > 0) {
+    const fr = contra / total
+    const sr = support / total
+
+    // MISLEADING: significant contradicting AND supporting both present
+    if (contra >= 1 && support >= 1 && total >= 3) {
+      const mixRatio = Math.min(fr, sr)
+      if (mixRatio >= 0.25) {
+        const conf = Math.min(75, Math.round(
+          40 + total * 4 + newsScore.confidence * 0.3 + conspiracyPenalty
+        ))
+        return { verdict: 'MISLEADING', confidence: Math.max(25, conf) }
+      }
+    }
+
+    // FACTUAL/STATISTICAL/TEMPORAL: any single contradiction → REFUTED
+    if (contra > 0 && (claimType === 'FACTUAL' || claimType === 'STATISTICAL' || claimType === 'TEMPORAL')) {
+      const conf = Math.min(97, Math.round(
+        55 + fr * 38 + (total > 3 ? 5 : 0) + newsScore.trustedCount * 3 + conspiracyPenalty
+      ))
+      return { verdict: 'REFUTED', confidence: Math.max(30, conf) }
+    }
+
+    // Strong refutation
+    if (fr >= 0.25) {
+      const conf = Math.min(97, Math.round(
+        52 + fr * 40 + newsScore.trustedCount * 4 +
+        (negSent > 0.5 ? 5 : 0) + conspiracyPenalty
+      ))
+      return { verdict: 'REFUTED', confidence: Math.max(30, conf) }
+    }
+
+    // Strong support
+    if (sr >= 0.30) {
+      const conf = Math.min(97, Math.round(
+        55 + sr * 36 + newsScore.trustedCount * 5 +
+        (posSent > 0.5 ? 5 : 0) + conspiracyPenalty
+      ))
+      return { verdict: 'SUPPORTED', confidence: Math.max(35, conf) }
+    }
+
+    // Enough reviews but mixed — use news as tiebreaker
+    if (total >= 3) {
+      if (fr > sr) {
+        const conf = Math.round(42 + fr * 28 + newsScore.confidence * 0.2 + conspiracyPenalty)
+        return { verdict: 'REFUTED', confidence: Math.max(25, Math.min(70, conf)) }
+      }
+      if (sr > fr) {
+        const conf = Math.round(44 + sr * 28 + newsScore.confidence * 0.2 + conspiracyPenalty)
+        return { verdict: 'SUPPORTED', confidence: Math.max(28, Math.min(72, conf)) }
+      }
+    }
+
+    // Weak single fact-check + news supplement
+    const supplementedConf = Math.round(
+      32 + (fr + sr) * 18 + newsScore.confidence * 0.4 + conspiracyPenalty
+    )
+    return {
+      verdict: 'UNCERTAIN',
+      confidence: Math.max(20, Math.min(58, supplementedConf)),
     }
   }
 
-  // ── Weighted fact-check score (60% weight) ──────────────────────────────────
-  // fc_score = 0 (all supporting) … 1 (all contradicting)
-  const fcScore = (contra * 1.0 + neutral * 0.5) / total  // 0–1
-  const fcWeight = 0.60
+  // ════════════════════════════════════════════════════════════════════════
+  // CASE 2: No fact-checks — derive verdict from news + sentiment alone
+  // ════════════════════════════════════════════════════════════════════════
 
-  // ── News/sentiment weight (40% = 30% news implied + 10% sentiment) ──────────
-  // News doesn't have explicit stance yet, use sentiment as proxy
-  const sentScore = 0.5 - sentimentNudge  // 0=positive, 1=negative
-  const otherWeight = 0.40
-
-  const weightedScore = fcScore * fcWeight + sentScore * otherWeight
-
-  // ── FACTUAL/STATISTICAL/TEMPORAL: any contradiction → REFUTED ──────────────
-  if (contra > 0 &&
-    (claimType === 'FACTUAL' || claimType === 'STATISTICAL' || claimType === 'TEMPORAL')) {
-    return { verdict: 'REFUTED', rawScore: Math.max(fr, 0.4) }
+  // Multiple trusted/fact-checker sources → lean SUPPORTED
+  if (newsScore.factCheckerCount >= 1 && newsScore.confidence >= 35) {
+    const conf = Math.min(78, Math.round(newsScore.confidence * 0.85 + conspiracyPenalty))
+    return { verdict: 'SUPPORTED', confidence: Math.max(25, conf) }
   }
 
-  // ── Threshold-based decision ─────────────────────────────────────────────────
-  // REFUTED:   weighted score ≥ 0.52 (fact-check leans contradicting)
-  // SUPPORTED: weighted score ≤ 0.38 (fact-check leans supporting)
-  // UNCERTAIN: only the middle band AND weak signal
-  if (weightedScore >= 0.52) {
-    // Distinguish strong refutation from mild
-    if (fr >= 0.5) return { verdict: 'REFUTED',   rawScore: fr }
-    if (fr >= 0.25) return { verdict: 'REFUTED',  rawScore: Math.max(fr, 0.35) }
-    return { verdict: 'MISLEADING', rawScore: weightedScore }
+  if (newsScore.trustedCount >= 2 && newsScore.confidence >= 30) {
+    const conf = Math.min(72, Math.round(newsScore.confidence * 0.80 + conspiracyPenalty))
+    return { verdict: 'SUPPORTED', confidence: Math.max(28, conf) }
   }
-  if (weightedScore <= 0.38) {
-    return { verdict: 'SUPPORTED', rawScore: sr }
+
+  // Some news coverage but unverified
+  if (newsScore.confidence >= 15) {
+    const sentNudge = posSent > 0.6 ? 5 : negSent > 0.6 ? -5 : 0
+    const conf = Math.min(52, Math.round(newsScore.confidence * 0.65 + sentNudge + conspiracyPenalty))
+    return { verdict: 'UNCERTAIN', confidence: Math.max(18, conf) }
   }
-  // Middle band — but if we have enough signals, still pick a side
-  if (total >= 3) {
-    if (fr > sr) return { verdict: 'REFUTED',   rawScore: fr }
-    if (sr > fr) return { verdict: 'SUPPORTED', rawScore: sr }
+
+  // Pure sentiment signal — weak but usable
+  if (negSent > 0.72) {
+    const conf = Math.round(25 + negSent * 22 + conspiracyPenalty)
+    return { verdict: 'REFUTED', confidence: Math.max(15, Math.min(45, conf)) }
   }
-  return { verdict: 'UNCERTAIN', rawScore: 0.50 }
+  if (posSent > 0.72) {
+    const conf = Math.round(22 + posSent * 20 + conspiracyPenalty)
+    return { verdict: 'SUPPORTED', confidence: Math.max(15, Math.min(42, conf)) }
+  }
+
+  // Conspiracy flag alone → refute with low confidence
+  if (conspiracyFlag) {
+    return { verdict: 'REFUTED', confidence: 28 }
+  }
+
+  // Truly no evidence at all → UNCERTAIN with LOW confidence (never 54%)
+  return { verdict: 'UNCERTAIN', confidence: 18 }
 }
 
-// ─── STEP 7: CREDIBILITY SCORE ────────────────────────────────────────────────
-// REFUTED:    5–28
-// SUPPORTED:  82–98
-// UNCERTAIN:  40–68
-// MISLEADING: 30–55
+// ─── STEP 7: CREDIBILITY SCORE (DB match path only) ──────────────────────────
+// Only used when a match is found in VERIFIED_FACTS_DB.
+// The API fallback path now gets confidence directly from decideFromAPIClaims.
 
 function computeScore(
   verdict:   VerdictLabel,
@@ -603,13 +805,14 @@ function computeScore(
 ): number {
   if (verdict === 'REFUTED') {
     if (claimType === 'STATISTICAL' || claimType === 'FACTUAL') {
+      // High-confidence DB match: deliberately low score
       return Math.round(5 + rawScore * 18)              // 5–23
     }
     return Math.min(28, Math.round(8 + rawScore * 20))  // 8–28
   }
 
   if (verdict === 'SUPPORTED') {
-    if (rawScore >= 0.9) return Math.round(95 + Math.random() * 3)  // 95–98
+    if (rawScore >= 0.9) return Math.round(94 + Math.min(4, rawScore * 3))
     return Math.round(82 + rawScore * 14)               // 82–96
   }
 
@@ -617,9 +820,9 @@ function computeScore(
     return Math.round(30 + rawScore * 25)               // 30–55
   }
 
-  // UNCERTAIN → 40–68
-  if (claimType === 'OPINION') return 48
-  return Math.round(40 + rawScore * 28)                 // 40–68
+  // UNCERTAIN from DB — opinion or very mixed
+  if (claimType === 'OPINION') return 45
+  return Math.round(38 + rawScore * 22)                 // 38–60 (never hits 54 unless rawScore=0.73)
 }
 
 // ─── STEP 8: REASONING (explicit mismatch callout) ───────────────────────────
@@ -762,6 +965,26 @@ export function runFactEngine(
     }
   }
 
+  // ── REALITY CHECK (pre-filter impossible/scam claims) ────────────────
+  const reality_check = performRealityCheck(claim)
+
+  // If claim fails reality check — return immediately without running pipeline
+  if (!reality_check.passed) {
+    return {
+      claim,
+      claim_type,
+      topic: topics,
+      verdict: 'REFUTED' as VerdictLabel,
+      credibility_score: 2,
+      reasoning: `⚠ ${reality_check.reason}`,
+      key_fact: reality_check.reason,
+      evidence_log: [],
+      reality_check,
+      evidence_count: 0,
+      news_count: 0,
+    }
+  }
+
   // ── API FALLBACK (No DB match) ──────────────────────────────────────
   // STEP 3 — Filter relevant claims
   const relevantClaims = filterRelevantClaims(rawClaims, topics)
@@ -769,22 +992,43 @@ export function runFactEngine(
   // STEP 4+5 — Build evidence with stances
   const evidence_log = buildEvidenceFromAPI(relevantClaims, news, topics)
 
-  // STEP 5 — Decision
-  const { verdict, rawScore } = decideFromAPIClaims(relevantClaims, claim_type, sentiment)
+  // STEP 5 — Decision (now using news data + dynamic confidence)
+  const conspiracyFlag = reality_check.flag === 'CONSPIRACY'
+  const { verdict, confidence } = decideFromAPIClaims(
+    relevantClaims, news, claim_type, sentiment, topics, conspiracyFlag
+  )
 
-  // STEP 7 — Credibility Score
-  const credibility_score = computeScore(verdict, rawScore, claim_type)
+  // Confidence IS the credibility score for the API path
+  const credibility_score = confidence
 
   // STEP 6 — Key Fact (auto-correct or best available)
-  const topEvidence   = evidence_log[0]
-  const key_fact = topEvidence
-    ? `${topEvidence.source}: ${topEvidence.insight}`
-    : `No verified fact-check found for this claim. Independent verification required.`
+  const topContradicting = evidence_log.find(e => e.stance === 'CONTRADICTING')
+  const topSupporting    = evidence_log.find(e => e.stance === 'SUPPORTING')
+  const topEvidence      = topContradicting ?? topSupporting ?? evidence_log[0]
 
-  // STEP 8 — Reasoning
+  const key_fact = topEvidence
+    ? `${topEvidence.source}: ${topEvidence.insight.slice(0, 200)}`
+    : verdict === 'UNCERTAIN'
+      ? `No verified fact-check found for this claim. Based on ${news.length} news article(s) found — independent verification recommended.`
+      : `No primary source data available. Verdict based on ${news.length} news coverage signal(s) and sentiment analysis.`
+
+  // STEP 8 — Reasoning (enhanced with news count)
   const entity    = keyFacts.entities[0] || topics[0] || 'subject'
   const attribute = topics[0] || 'claim'
-  const reasoning = buildReasoning(claim, verdict, claim_type, keyFacts, undefined, topics, entity, attribute)
+  let reasoning = buildReasoning(claim, verdict, claim_type, keyFacts, undefined, topics, entity, attribute)
+
+  // Append conspiracy warning if flagged
+  if (conspiracyFlag) {
+    reasoning += ` ⚠ Note: This claim contains conspiracy theory markers — extra scrutiny applied and confidence reduced.`
+  }
+
+  // Append data availability info
+  const totalEvidence = relevantClaims.length + news.length
+  if (totalEvidence === 0) {
+    reasoning += ` [Data: No fact-checks or news coverage found — verdict based on text analysis only.]`
+  } else {
+    reasoning += ` [Data: ${relevantClaims.length} fact-check result(s), ${news.length} news article(s)]`
+  }
 
   return {
     claim,
@@ -795,5 +1039,8 @@ export function runFactEngine(
     reasoning,
     key_fact,
     evidence_log,
+    reality_check,
+    evidence_count: totalEvidence,
+    news_count: news.length,
   }
 }

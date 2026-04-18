@@ -6,7 +6,7 @@ import {
   detectCategory, fetchTrendingIndiaTopics,
   ratingToVerdict, extractClaimFromUrl, detectInputType,
 } from '../services/api'
-import { runFactEngine } from '../services/factEngine'
+import { runFactEngine, performRealityCheck } from '../services/factEngine'
 import { computeViralityScore } from '../services/viralityEngine'
 import { geminiReason } from '../services/geminiEngine'
 import type { VerificationEntry } from '../context/VerifyContext'
@@ -157,13 +157,30 @@ function deduplicateSpeech(text: string): string {
   return result.join(' ').trim()
 }
 
-// ── Speech Recognition hook — fixed for mobile WebKit duplicate word bug ───────
-// Root cause: mobile Chrome/Safari in continuous mode re-sends previous final
-// results when a new result arrives. Fix: track the last processed resultIndex.
+// ── Speech Recognition — Robust Mobile Fix ────────────────────────────────────
+//
+// Problem on mobile (Android Chrome / iOS Safari):
+//   "continuous: true" causes the browser to automatically stop/restart
+//   recognition. On restart, some browsers re-send all previous finalized
+//   results, causing words to appear 10-15 times.
+//
+// Solution:
+//   - Detect mobile user-agent
+//   - Use continuous=false on mobile (single-utterance mode)
+//   - On utterance end, if user is still "listening", restart automatically
+//   - This avoids the replay-on-restart issue entirely
+//   - On desktop, use continuous=true with resultIndex tracking
+
+const IS_MOBILE = /Android|iPhone|iPad|iPod|webOS|BlackBerry|IEMobile|Opera Mini/i.test(
+  typeof navigator !== 'undefined' ? navigator.userAgent : ''
+)
+
 function useSpeechRecognition(onFinalResult: (text: string) => void) {
-  const recognitionRef   = useRef<SpeechRecognition | null>(null)
-  const lastIndexRef     = useRef<number>(0)   // tracks highest processed result index
-  const accumulatedRef   = useRef<string>('')  // running final transcript
+  const recognitionRef  = useRef<SpeechRecognition | null>(null)
+  const lastIndexRef    = useRef<number>(0)   // desktop: tracks highest processed index
+  const accumulatedRef  = useRef<string>('')  // running final transcript across utterances
+  const listeningRef    = useRef<boolean>(false) // authoritative listening state for closures
+  const seenTextsRef    = useRef<Set<string>>(new Set()) // deduplicate exact phrases
   const [listening, setListening] = useState(false)
   const [supported, setSupported] = useState(true)
   const [interimText, setInterimText] = useState('')
@@ -179,8 +196,11 @@ function useSpeechRecognition(onFinalResult: (text: string) => void) {
       return
     }
     const rec = new SpeechRecognitionApi()
-    rec.continuous      = true   // keep recording until user stops
-    rec.interimResults  = true   // stream partial results live
+
+    // Mobile: single-utterance mode prevents replay-on-restart bug
+    // Desktop: continuous mode for seamless recording
+    rec.continuous      = !IS_MOBILE
+    rec.interimResults  = true
     rec.lang            = 'en-IN'
     rec.maxAlternatives = 1
 
@@ -188,39 +208,78 @@ function useSpeechRecognition(onFinalResult: (text: string) => void) {
       let newFinalText = ''
       let interimBuf   = ''
 
-      // KEY FIX: only process results from lastIndexRef onward
-      // This prevents re-processing old final results that mobile re-sends
+      // Only process results from lastIndexRef onward.
+      // Prevents re-processing results that mobile sends again on restart.
+      // Safety: if e.results.length < lastIndexRef (session reset), reset pointer.
+      if (e.results.length < lastIndexRef.current) {
+        lastIndexRef.current = 0  // session was reset, start fresh
+      }
+
       for (let i = lastIndexRef.current; i < e.results.length; i++) {
         const transcript = e.results[i][0].transcript
         if (e.results[i].isFinal) {
           newFinalText += transcript + ' '
-          lastIndexRef.current = i + 1  // advance pointer past this final result
+          lastIndexRef.current = i + 1
         } else {
           interimBuf += transcript
         }
       }
 
       if (newFinalText) {
-        // Clean and deduplicate before appending
-        const cleaned = deduplicateSpeech(newFinalText.trim())
-        accumulatedRef.current = deduplicateSpeech(
-          (accumulatedRef.current + ' ' + cleaned).trim()
-        )
-        onFinalResult(accumulatedRef.current)
+        const cleaned = newFinalText.trim()
+
+        // De-duplicate exact phrases (prevents 10-15x repeats)
+        // Normalise: lowercase, strip punctuation for comparison key
+        const key = cleaned.toLowerCase().replace(/[^a-z0-9\s]/g, '').trim()
+        if (key && !seenTextsRef.current.has(key)) {
+          seenTextsRef.current.add(key)
+          // Also apply word-level dedup
+          const deduped = deduplicateSpeech(cleaned)
+          accumulatedRef.current = deduplicateSpeech(
+            (accumulatedRef.current + ' ' + deduped).trim()
+          )
+          onFinalResult(accumulatedRef.current)
+        }
+        // On mobile: clear interim since utterance is done
+        if (IS_MOBILE) setInterimText('')
       }
 
-      // Show live interim preview
-      setInterimText(interimBuf.trim())
+      if (!IS_MOBILE) setInterimText(interimBuf.trim())
+      else if (interimBuf) setInterimText(interimBuf.trim())
     }
 
     rec.onerror = (e) => {
-      // 'no-speech' is normal on mobile — don't show as error
-      if ((e as SpeechRecognitionErrorEvent).error !== 'no-speech') {
-        console.warn('[STT]', (e as SpeechRecognitionErrorEvent).error)
+      const err = (e as SpeechRecognitionErrorEvent).error
+      if (err === 'no-speech' || err === 'aborted') return  // normal on mobile
+      console.warn('[STT]', err)
+      if (err !== 'not-allowed') {
+        // Non-critical error: try to restart on mobile
+        if (IS_MOBILE && listeningRef.current) {
+          setTimeout(() => { try { rec.start() } catch { /* already started */ } }, 200)
+        }
+      } else {
+        setListening(false)
+        listeningRef.current = false
       }
-      setListening(false)
     }
-    rec.onend = () => setListening(false)
+
+    rec.onend = () => {
+      setInterimText('')
+      if (IS_MOBILE && listeningRef.current) {
+        // Mobile: auto-restart after each utterance ends
+        // Reset resultIndex tracking since each start is a fresh session
+        lastIndexRef.current = 0
+        setTimeout(() => {
+          if (listeningRef.current) {
+            try { rec.start() } catch { /* already starting */ }
+          }
+        }, 150)  // small delay to let the API settle
+      } else {
+        setListening(false)
+        listeningRef.current = false
+      }
+    }
+
     recognitionRef.current = rec
   }, [onFinalResult])
 
@@ -229,14 +288,17 @@ function useSpeechRecognition(onFinalResult: (text: string) => void) {
     // Reset state for new recording session
     lastIndexRef.current   = 0
     accumulatedRef.current = ''
+    seenTextsRef.current   = new Set()
     setInterimText('')
     setListening(true)
+    listeningRef.current = true
     try {
       recognitionRef.current.start()
     } catch { /* already started */ }
   }, [listening])
 
   const stopListening = useCallback(() => {
+    listeningRef.current = false
     recognitionRef.current?.stop()
     setListening(false)
     setInterimText('')
@@ -256,6 +318,7 @@ export default function Dashboard() {
   const [mediaPreview, setMediaPreview] = useState<string | null>(null)
   const [ocrStatus, setOcrStatus]       = useState<'idle' | 'reading' | 'done' | 'error'>('idle')
   const [completedSteps, setCompletedSteps] = useState<ScanStep[]>([])
+  const [realityWarning, setRealityWarning] = useState<{ show: boolean; flag: string; reason: string; isBlock: boolean }>({ show: false, flag: '', reason: '', isBlock: false })
   const fileInputRef    = useRef<HTMLInputElement>(null)
   const abortCtrlRef    = useRef<AbortController | null>(null)
 
@@ -314,6 +377,22 @@ export default function Dashboard() {
   const handleVerify = async () => {
     let text = claimText.trim().replace(/\[…[^\]]*\]$/, '').trim()
     if (!text && !mediaFile) return
+
+    // ── Reality Check (pre-filter before any API calls) ──────────────────────
+    if (text && !text.startsWith('[')) {
+      const reality = performRealityCheck(text)
+      if (!reality.passed) {
+        // Hard block: scam or impossible — do NOT run pipeline
+        setRealityWarning({ show: true, flag: reality.flag, reason: reality.reason, isBlock: true })
+        return
+      }
+      if (reality.flag === 'CONSPIRACY') {
+        // Soft warning: process but show banner
+        setRealityWarning({ show: true, flag: reality.flag, reason: reality.reason, isBlock: false })
+      } else {
+        setRealityWarning({ show: false, flag: '', reason: '', isBlock: false })
+      }
+    }
 
     // ── Check claim cache first (DNR) ────────────────────────────
     const cacheKey = text.toLowerCase().slice(0, 200)
@@ -405,6 +484,9 @@ export default function Dashboard() {
         timestamp: new Date().toISOString(),
         virality_score: virality.score,
         virality_label: virality.label,
+        reality_check:  structured.reality_check,
+        evidence_count: structured.evidence_count,
+        news_count:     structured.news_count,
       }
 
       // ── Cache result ─────────────────────────────────────────────
@@ -455,6 +537,36 @@ export default function Dashboard() {
             <p className="text-on-surface-variant text-sm md:text-base mb-5 md:mb-6 font-body max-w-lg leading-relaxed">
               Paste a link, text, or upload a screenshot to reveal the truth behind viral narratives.
             </p>
+
+            {/* Reality Check Warning Banner */}
+            {realityWarning.show && (
+              <div className={`flex items-start gap-3 p-4 rounded-2xl mb-4 border ${
+                realityWarning.isBlock
+                  ? 'bg-error/10 border-error/30 text-error'
+                  : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-400'
+              }`}>
+                <span className="material-symbols-outlined text-xl flex-shrink-0 mt-0.5" style={{ fontVariationSettings: "'FILL' 1" }}>
+                  {realityWarning.flag === 'SCAM' ? 'gpp_bad' : realityWarning.flag === 'IMPOSSIBLE' ? 'block' : 'warning'}
+                </span>
+                <div className="flex-1 min-w-0">
+                  <p className="text-xs font-black uppercase tracking-widest mb-1">
+                    {realityWarning.flag === 'SCAM' ? '🚫 Scam / Fraud Detected — Verification Stopped'
+                      : realityWarning.flag === 'IMPOSSIBLE' ? '🚫 Impossible Claim — Verification Stopped'
+                      : '⚠ Conspiracy Theory Markers Detected'}
+                  </p>
+                  <p className="text-xs leading-relaxed">{realityWarning.reason}</p>
+                  {!realityWarning.isBlock && (
+                    <p className="text-[10px] font-bold mt-1 opacity-70">Processing continued with extra scrutiny applied.</p>
+                  )}
+                </div>
+                <button
+                  onClick={() => setRealityWarning({ show: false, flag: '', reason: '', isBlock: false })}
+                  className="flex-shrink-0 text-current opacity-60 hover:opacity-100"
+                >
+                  <span className="material-symbols-outlined text-sm">close</span>
+                </button>
+              </div>
+            )}
 
             {/* Input type tabs — scrollable on mobile */}
             <div className="flex gap-1 mb-4 bg-surface-container-lowest rounded-xl p-1 w-fit overflow-x-auto max-w-full">

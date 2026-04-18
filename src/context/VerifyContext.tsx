@@ -24,6 +24,10 @@ export interface VerificationEntry {
   timestamp: string
   virality_score?: number       // 0-100 virality score
   virality_label?: 'Normal' | 'Rising' | 'Exploding'
+  // Reality check result
+  reality_check?: { passed: boolean; flag: string; reason: string }
+  evidence_count?: number       // total evidence pieces used
+  news_count?: number           // news articles found
 }
 
 

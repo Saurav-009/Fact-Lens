@@ -182,6 +182,92 @@ interface NewsCacheEntry { articles: NewsArticle[]; ts: number }
 const newsCache = new Map<string, NewsCacheEntry>()
 const NEWS_CACHE_TTL = 5 * 60 * 1000 // 5 minutes
 
+// ─── RSS Feed Fallback ────────────────────────────────────────────────────────
+// Used when NewsAPI returns 0–1 articles. Scrapes RSS feeds from trusted sources
+// via allorigins.win proxy to bypass CORS restrictions.
+// These are India-first trusted sources that cover major Indian stories.
+
+interface RSSFeed { name: string; url: string; tier: number }
+
+const RSS_FEEDS: RSSFeed[] = [
+  // Tier 3: Dedicated fact-checkers
+  { name: 'PIB Fact Check',  tier: 3, url: 'https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3' },
+  // Tier 2: Major Indian outlets
+  { name: 'The Hindu',       tier: 2, url: 'https://www.thehindu.com/news/national/feeder/default.rss' },
+  { name: 'NDTV',            tier: 2, url: 'https://feeds.feedburner.com/ndtvnews-india-news' },
+  { name: 'India Today',     tier: 2, url: 'https://www.indiatoday.in/rss/1206514' },
+  // Tier 1: International
+  { name: 'Reuters India',   tier: 1, url: 'https://feeds.reuters.com/reuters/INtopNews' },
+  { name: 'BBC South Asia',  tier: 1, url: 'http://feeds.bbci.co.uk/news/world/south_asia/rss.xml' },
+]
+
+function parseRSSXML(xml: string, sourceName: string): NewsArticle[] {
+  const items: NewsArticle[] = []
+  // Match <item> blocks
+  const itemMatches = xml.match(/<item[\s\S]*?<\/item>/g) ?? []
+  for (const item of itemMatches.slice(0, 8)) {
+    const title       = item.match(/<title><!\[CDATA\[([\s\S]*?)\]\]><\/title>|<title>([\s\S]*?)<\/title>/)?.[1] || ''
+    const link        = item.match(/<link>([\s\S]*?)<\/link>|<guid[^>]*>(https?:\/\/[^<]+)<\/guid>/)?.[1]?.trim() || ''
+    const description = item.match(/<description><!\[CDATA\[([\s\S]*?)\]\]><\/description>|<description>([\s\S]*?)<\/description>/)?.[1]
+              ?.replace(/<[^>]+>/g, '').trim() || null
+    const pubDate     = item.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] || new Date().toISOString()
+
+    if (!title || !link) continue
+
+    try {
+      items.push({
+        title:       title.replace(/<[^>]+>/g, '').trim(),
+        description: description?.slice(0, 200) || null,
+        url:         link,
+        source:      { name: sourceName },
+        publishedAt: new Date(pubDate).toISOString(),
+      })
+    } catch { /* invalid date */ }
+  }
+  return items
+}
+
+async function fetchRSSFallback(query: string, signal?: AbortSignal): Promise<NewsArticle[]> {
+  const queryWords = query.toLowerCase().split(/\s+/).filter(w => w.length > 3)
+  if (queryWords.length === 0) return []
+
+  const results = await Promise.allSettled(
+    RSS_FEEDS.map(async (feed) => {
+      const ctrl = new AbortController()
+      const tid = setTimeout(() => ctrl.abort(), 5000)
+      signal?.addEventListener('abort', () => ctrl.abort())
+      try {
+        const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(feed.url)}`
+        const res = await fetch(proxyUrl, { signal: ctrl.signal })
+        clearTimeout(tid)
+        if (!res.ok) return []
+        const data = await res.json()
+        const articles = parseRSSXML(data.contents ?? '', feed.name)
+        // Filter to articles relevant to query (must contain at least 1 query word)
+        return articles.filter(a => {
+          const text = `${a.title} ${a.description ?? ''}`.toLowerCase()
+          return queryWords.some(w => text.includes(w))
+        })
+      } catch {
+        clearTimeout(tid)
+        return []
+      }
+    })
+  )
+
+  const all: NewsArticle[] = []
+  for (const r of results) {
+    if (r.status === 'fulfilled') all.push(...r.value)
+  }
+
+  // Deduplicate and sort by date (most recent first)
+  const seen = new Set<string>()
+  return all
+    .filter(a => a.title && !seen.has(a.title) && seen.add(a.title))
+    .sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime())
+    .slice(0, 8)
+}
+
 // ─── News API — Prioritized date waterfall ────────────────────────────────────
 // Strategy: try 24h first → 7 days → 30 days → all-time
 // Each window that returns ≥ 2 articles wins immediately (fast-path)
@@ -284,6 +370,23 @@ export async function fetchRelatedNews(query: string, signal?: AbortSignal): Pro
   } catch (e) {
     console.warn('News API:', e)
     result = []
+  }
+
+  // ── Priority 5: RSS Feed Fallback ────────────────────────────────────────
+  // Trigger when: NewsAPI returned 0–1 articles (key word: not enough signal)
+  if (result.length <= 1) {
+    try {
+      const rssArticles = await fetchRSSFallback(query, signal)
+      if (rssArticles.length > 0) {
+        // Merge: NewsAPI + RSS, dedup, sort by date
+        const merged = dedup([...result, ...rssArticles])
+          .sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime())
+        result = merged.slice(0, 8)
+        console.info(`[RSS Fallback] Supplemented ${rssArticles.length} article(s) from trusted RSS feeds`)
+      }
+    } catch (e) {
+      console.warn('[RSS Fallback] failed:', e)
+    }
   }
 
   // Cache result
