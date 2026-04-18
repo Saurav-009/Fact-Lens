@@ -313,6 +313,26 @@ export function classifyClaimType(claim: string): ClaimType {
   return 'MIXED'
 }
 
+// ─── CLAIM INTENT CLASSIFIER ──────────────────────────────────────────────────
+// Determines HOW a claim should be interpreted, separate from what TYPE it is.
+//   'time-specific' → contains a 4-digit year e.g. "…in 2026"
+//   'recent'        → contains relative time words (today / now / recently)
+//   'general'       → no time anchor — "has this happened at all?"
+
+export type ClaimIntent = 'time-specific' | 'recent' | 'general'
+
+export function classifyClaimIntent(claim: string): ClaimIntent {
+  if (/\b(202[0-9]|20[0-1][0-9]|19[0-9]{2})\b/.test(claim)) return 'time-specific'
+  if (/\b(today|now|recently|just|this week|this month|this year)\b/i.test(claim)) return 'recent'
+  return 'general'
+}
+
+// Extract a 4-digit year from a claim string
+export function extractClaimedYear(claim: string): string | null {
+  const m = claim.match(/\b(20[0-9]{2}|19[0-9]{2})\b/)
+  return m ? m[1] : null
+}
+
 // ─── STEP 2: EXTRACT KEY FACTS ────────────────────────────────────────────────
 
 export interface KeyFacts {
@@ -698,6 +718,11 @@ function scoreNewsEvidence(
 //  - Old fact-check alone → hybrid / Gemini
 //  - ≥2 news titles contain contradiction keywords → REFUTED
 //  - Confidence is dynamically scored (never static)
+//
+// 🧠 CLAIM INTELLIGENCE LAYER (v2):
+//  - 'general' claims (no year): "Has this happened?" → REFUTED when no event news found
+//  - 'time-specific' claims: year extracted, checked against news titles
+//  - 'recent' claims: most recent news dominates
 
 export function ratingToStance(rating: string): EvidenceStance {
   const r = rating.toLowerCase()
@@ -708,14 +733,33 @@ export function ratingToStance(rating: string): EvidenceStance {
   return 'NEUTRAL'
 }
 
+// ── Strong multi-source contradiction detection ───────────────────────────────
+// Explicit hoax/fake/debunked in ARTICLE TITLES (much stronger signal than description)
+const STRONG_CONTRADICTION_KEYWORDS = [
+  'fake', 'hoax', 'false', 'debunked', 'not true', 'fabricated',
+  'disinformation', 'misinformation', 'misleading', 'baseless', 'refuted',
+]
+
+function titleHasStrongContradiction(article: NewsArticle): boolean {
+  const title = (article.title ?? '').toLowerCase()
+  return STRONG_CONTRADICTION_KEYWORDS.some(kw => title.includes(kw))
+}
+
+// ── Death / event keyword detection ──────────────────────────────────────────
+function hasDeathKeyword(article: NewsArticle): boolean {
+  const text = `${article.title} ${article.description ?? ''}`.toLowerCase()
+  return /passed away|dies|died|death|demise|no more|obituary|rip |rest in peace/.test(text)
+}
+
 /**
- * STEP 5: SMART EVIDENCE DECISION ENGINE
+ * STEP 5: SMART CLAIM-INTENT-AWARE DECISION ENGINE
  *
- * Uses recency-based weighting to decide verdict:
- *  1. Fact-check trust decays with age
- *  2. Fresh news (≤7d) overrides old fact-checks
- *  3. Contradiction keywords in ≥2 news articles → REFUTED
- *  4. Confidence is dynamically scored from evidence
+ * Layers (in order of priority):
+ *  0. Strong contradiction in ≥2 article TITLES → REFUTED
+ *  1. Claim Intent: general / time-specific / recent
+ *  2. Fact-check recency routing
+ *  3. News primary signal (≥3 fresh articles)
+ *  4. Hybrid
  */
 export function decideFromEvidence(
   claims:         FactCheckClaim[],
@@ -723,12 +767,15 @@ export function decideFromEvidence(
   claimType:      ClaimType,
   sentiment:      SentimentScore[],
   topics:         string[],
-  conspiracyFlag: boolean
+  conspiracyFlag: boolean,
+  originalClaim?: string          // NEW: passed in from runFactEngine
 ): { verdict: VerdictLabel; confidence: number; decisionSource: string } {
 
+  const claim = originalClaim ?? ''
+
   // ── Debug Logs ────────────────────────────────────────────────────────────
-  const bestFCDate  = bestClaimDate(claims)
-  const factWeight  = getFactCheckWeight(bestFCDate)
+  const bestFCDate    = bestClaimDate(claims)
+  const factWeight    = getFactCheckWeight(bestFCDate)
   const freshArticles = news.filter(a => daysSincePublished(a.publishedAt) <= 7)
 
   console.log('FACT WEIGHT:', factWeight.toFixed(2))
@@ -740,16 +787,102 @@ export function decideFromEvidence(
   const posSent = sentiment.find(s => /pos/i.test(s.label))?.score ?? 0
 
   // ── News evidence scoring ─────────────────────────────────────────────────
-  const newsScore = scoreNewsEvidence(news, topics)
+  const newsScore        = scoreNewsEvidence(news, topics)
   const conspiracyPenalty = conspiracyFlag ? -15 : 0
 
-  // ── STEP 5a: Detect contradiction keywords in recent news ─────────────────
+  // ══════════════════════════════════════════════════════════════════════════
+  // LAYER 0 — STRONG MULTI-SOURCE CONTRADICTION
+  // If ≥2 article TITLES contain hard debunking words → REFUTED immediately
+  // ══════════════════════════════════════════════════════════════════════════
+  const titleContradictions = news.filter(a => titleHasStrongContradiction(a))
+  if (titleContradictions.length >= 2) {
+    const conf = Math.min(93, 60 + titleContradictions.length * 8 + newsScore.recentCount * 3 + conspiracyPenalty)
+    console.log('FINAL DECISION SOURCE: title-contradiction (count=' + titleContradictions.length + ')')
+    return { verdict: 'REFUTED', confidence: Math.max(45, conf), decisionSource: 'title-contradiction' }
+  }
+
+  // ── STEP 5a: Detect contradiction keywords in recent news (desc+title) ────
   // If ≥2 fresh news articles contain debunking language → REFUTED
   const freshContradictions = freshArticles.filter(a => hasContradictionKeyword(a))
   if (freshContradictions.length >= 2) {
     const conf = Math.min(92, 55 + freshContradictions.length * 8 + newsScore.recentCount * 3 + conspiracyPenalty)
     console.log('FINAL DECISION SOURCE: news-contradiction')
     return { verdict: 'REFUTED', confidence: Math.max(40, conf), decisionSource: 'news-contradiction' }
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // LAYER 1 — CLAIM INTELLIGENCE (Intent-aware routing)
+  // ══════════════════════════════════════════════════════════════════════════
+  const intent = classifyClaimIntent(claim)
+  console.log('CLAIM INTENT:', intent)
+
+  if (intent === 'general' && claim.length > 0) {
+    // "Asha Bhosle passed away" — is this something that HAS happened?
+    // Check if claim involves a death/event assertion
+    const isDeathClaim   = /passed away|dies|died|death|demise|no more|rip|dead/i.test(claim)
+    const isEventClaim   = /happened|occurred|launched|released|arrested|elected|won|lost|banned|cancelled/i.test(claim)
+
+    if (isDeathClaim) {
+      const deathNewsExists = news.some(a => hasDeathKeyword(a))
+      if (!deathNewsExists && freshArticles.length >= 3) {
+        // Multiple fresh news exist but none mention death → claim is false
+        console.log('FINAL DECISION SOURCE: general-death-not-found')
+        return {
+          verdict:        'REFUTED',
+          confidence:     Math.min(88, 55 + freshArticles.length * 5 + conspiracyPenalty),
+          decisionSource: 'general-death-not-found',
+        }
+      }
+      if (deathNewsExists) {
+        // Death news found without a year being required → SUPPORTED
+        const conf = Math.min(85, 50 + newsScore.recentCount * 5 + newsScore.trustedCount * 5 + conspiracyPenalty)
+        console.log('FINAL DECISION SOURCE: general-death-confirmed')
+        return { verdict: 'SUPPORTED', confidence: Math.max(35, conf), decisionSource: 'general-death-confirmed' }
+      }
+    }
+
+    if (isEventClaim && freshArticles.length >= 3) {
+      // General event claim + enough fresh news → decide from news
+      console.log('FINAL DECISION SOURCE: general-event-news-primary')
+      return decideFromNews(news, freshArticles, newsScore, negSent, posSent, conspiracyPenalty, totalEvidence(claims, news))
+    }
+  }
+
+  if (intent === 'time-specific' && claim.length > 0) {
+    // "Asha Bhosle passed away in 2026" — check if the specific year is corroborated
+    const claimedYear = extractClaimedYear(claim)
+    if (claimedYear) {
+      const isDeathClaim = /passed away|dies|died|death|demise|no more|rip|dead/i.test(claim)
+      if (isDeathClaim) {
+        const deathNewsExists = news.some(a => hasDeathKeyword(a))
+        const yearMatchExists = news.some(a =>
+          (a.title + ' ' + (a.description ?? '')).includes(claimedYear) && hasDeathKeyword(a)
+        )
+        if (!deathNewsExists && freshArticles.length >= 3) {
+          // No death news at all → REFUTED
+          console.log('FINAL DECISION SOURCE: time-specific-death-not-found')
+          return {
+            verdict:        'REFUTED',
+            confidence:     Math.min(88, 55 + freshArticles.length * 5 + conspiracyPenalty),
+            decisionSource: 'time-specific-death-not-found',
+          }
+        }
+        if (deathNewsExists && !yearMatchExists) {
+          // Death happened but NOT in claimed year → MISLEADING or REFUTED
+          console.log('FINAL DECISION SOURCE: time-specific-year-mismatch')
+          return {
+            verdict:        'REFUTED',
+            confidence:     Math.min(82, 55 + newsScore.recentCount * 4 + conspiracyPenalty),
+            decisionSource: 'time-specific-year-mismatch',
+          }
+        }
+        if (yearMatchExists) {
+          const conf = Math.min(85, 55 + newsScore.recentCount * 5 + newsScore.trustedCount * 5 + conspiracyPenalty)
+          console.log('FINAL DECISION SOURCE: time-specific-year-confirmed')
+          return { verdict: 'SUPPORTED', confidence: Math.max(40, conf), decisionSource: 'time-specific-year-confirmed' }
+        }
+      }
+    }
   }
 
   // ── Count fact-check stances ────────────────────────────────────────────
@@ -785,7 +918,7 @@ export function decideFromEvidence(
   } else {
     // ── Rule 3: HYBRID — use both, weighted by fact freshness ─────────────
     console.log('FINAL DECISION SOURCE: hybrid (factWeight=' + factWeight.toFixed(2) + ', freshNews=' + freshArticles.length + ')')
-    return decideHybrid(claims, news, total, fr, sr, claimType, newsScore, negSent, posSent, conspiracyPenalty, factWeight)
+    return decideHybrid(claims, news, total, fr, sr, claimType, newsScore, negSent, posSent, conspiracyPenalty, factWeight, conspiracyFlag)
   }
 }
 
@@ -886,7 +1019,8 @@ function decideHybrid(
   claims: FactCheckClaim[], news: NewsArticle[],
   total: number, fr: number, sr: number,
   claimType: ClaimType, newsScore: ReturnType<typeof scoreNewsEvidence>,
-  negSent: number, posSent: number, conspiracyPenalty: number, factWeight: number
+  negSent: number, posSent: number, conspiracyPenalty: number, factWeight: number,
+  conspiracyFlagLocal?: boolean   // FIX: was using undeclared variable
 ): { verdict: VerdictLabel; confidence: number; decisionSource: string } {
 
   // Strong news signal even with few articles
@@ -917,7 +1051,7 @@ function decideHybrid(
     return { verdict: 'UNCERTAIN', confidence: Math.max(18, conf), decisionSource: 'hybrid-news-only' }
   }
 
-  if (conspiracyFlag) return { verdict: 'REFUTED', confidence: 28, decisionSource: 'hybrid-conspiracy' }
+  if (conspiracyFlagLocal) return { verdict: 'REFUTED', confidence: 28, decisionSource: 'hybrid-conspiracy' }
   return { verdict: 'UNCERTAIN', confidence: 18, decisionSource: 'hybrid-no-data' }
 }
 
@@ -1011,10 +1145,18 @@ function buildReasoning(
 
 // ─── STEP 6: BUILD EVIDENCE LOG WITH STANCE ──────────────────────────────────
 
+/**
+ * Builds the evidence log and sorts it according to the final verdict:
+ *   REFUTED   → CONTRADICTING first (show the debunking evidence prominently)
+ *   SUPPORTED → SUPPORTING first
+ *   UNCERTAIN → NEUTRAL first
+ * This matches the UI display rule in the spec.
+ */
 function buildEvidenceFromAPI(
   claims:  FactCheckClaim[],
   news:    NewsArticle[],
-  topics:  string[]
+  topics:  string[],
+  verdict?: VerdictLabel     // NEW: used to sort by display priority
 ): EvidenceItem[] {
   const items: EvidenceItem[] = []
 
@@ -1033,18 +1175,31 @@ function buildEvidenceFromAPI(
 
   const filteredNews = filterRelevantNews(news, topics)
   for (const a of filteredNews) {
+    // Classify news stance: contradiction keywords → CONTRADICTING, otherwise NEUTRAL
+    const newsStance: EvidenceStance = hasContradictionKeyword(a) ? 'CONTRADICTING' : 'NEUTRAL'
     items.push({
       source:  a.source.name,
       title:   a.title,
       insight: (a.description ?? a.title).slice(0, 130),
-      stance:  'NEUTRAL',
+      stance:  newsStance,
       url:     a.url,
     })
   }
 
-  // Prioritise: CONTRADICTING → SUPPORTING → NEUTRAL
-  const rank = (s: EvidenceStance) => s === 'CONTRADICTING' ? 0 : s === 'SUPPORTING' ? 1 : 2
-  return items.sort((a, b) => rank(a.stance) - rank(b.stance)).slice(0, 5)
+  // Sort priority based on final verdict (UI display rule from spec)
+  // REFUTED   → show CONTRADICTING first
+  // SUPPORTED → show SUPPORTING first
+  // UNCERTAIN → show NEUTRAL first
+  const priorityOrder = (s: EvidenceStance, v: VerdictLabel | undefined): number => {
+    if (v === 'REFUTED')   return s === 'CONTRADICTING' ? 0 : s === 'NEUTRAL' ? 1 : 2
+    if (v === 'SUPPORTED') return s === 'SUPPORTING'    ? 0 : s === 'NEUTRAL' ? 1 : 2
+    // UNCERTAIN / undefined → neutral first
+    return s === 'NEUTRAL' ? 0 : s === 'SUPPORTING' ? 1 : 2
+  }
+
+  return items
+    .sort((a, b) => priorityOrder(a.stance, verdict) - priorityOrder(b.stance, verdict))
+    .slice(0, 6)  // show up to 6 evidence items
 }
 
 // ─── MAIN ENTRY POINT ─────────────────────────────────────────────────────────
@@ -1131,14 +1286,14 @@ export function runFactEngine(
   // STEP 3 — Filter relevant claims
   const relevantClaims = filterRelevantClaims(rawClaims, topics)
 
-  // STEP 4+5 — Build evidence with stances
-  const evidence_log = buildEvidenceFromAPI(relevantClaims, news, topics)
-
-  // STEP 5 — Decision (now using news data + dynamic confidence)
+  // STEP 5 — Decision (now using news data + dynamic confidence + claim intent)
   const conspiracyFlag = reality_check.flag === 'CONSPIRACY'
-  const { verdict, confidence } = decideFromAPIClaims(
-    relevantClaims, news, claim_type, sentiment, topics, conspiracyFlag
+  const { verdict, confidence } = decideFromEvidence(
+    relevantClaims, news, claim_type, sentiment, topics, conspiracyFlag, claim
   )
+
+  // STEP 4+5 — Build evidence with stances (verdict-aware sorting)
+  const evidence_log = buildEvidenceFromAPI(relevantClaims, news, topics, verdict)
 
   // Confidence IS the credibility score for the API path
   const credibility_score = confidence

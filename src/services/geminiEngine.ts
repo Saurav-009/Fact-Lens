@@ -11,6 +11,7 @@
  */
 
 import type { FactCheckClaim, NewsArticle, SentimentScore, VerdictLabel } from './api'
+import { classifyClaimIntent, extractClaimedYear } from './factEngine'
 import type { ViralityResult } from './viralityEngine'
 
 const GEMINI_KEY = import.meta.env.VITE_GEMINI_API_KEY as string | undefined
@@ -65,7 +66,17 @@ function buildStructuredInput(
     }))
   )
 
-  return JSON.stringify({ claim, recent_news: recentNews, fact_checks: factChecks }, null, 2)
+  // Claim intelligence metadata
+  const intent     = classifyClaimIntent(claim)
+  const claimedYear = intent === 'time-specific' ? extractClaimedYear(claim) : null
+
+  return JSON.stringify({
+    claim,
+    claim_intent:  intent,          // 'general' | 'time-specific' | 'recent'
+    claimed_year:  claimedYear,     // e.g. "2026" or null
+    recent_news:   recentNews,
+    fact_checks:   factChecks,
+  }, null, 2)
 }
 
 // ── Build the mandatory Gemini prompt ─────────────────────────────────────────
@@ -103,13 +114,31 @@ Give LOWER PRIORITY to:
   - OLD fact-checks (>30 days) when fresh news contradicts them
   - Single-source claims with no corroboration
 
-RULES (strictly follow):
+🧠 CLAIM INTENT RULES (most important — follow strictly):
+
+If claim_intent = "general" (e.g. "Asha Bhosle passed away"):
+  - The question is: HAS this event ever happened?
+  - If ≥3 fresh news articles exist but NONE mention this event → REFUTED
+  - If news articles DO confirm the event → SUPPORTED
+  - Do NOT return SUPPORTED just because the person/topic exists in news
+
+If claim_intent = "time-specific" (e.g. "Asha Bhosle passed away in 2026"):
+  - The question is: Did this happen IN the specific year (claimed_year)?
+  - If no death/event news exists → REFUTED
+  - If event news exists but does NOT match claimed_year → REFUTED (year mismatch)
+  - If event news explicitly confirms claimed_year → SUPPORTED
+
+If claim_intent = "recent" (e.g. "Asha Bhosle just passed away"):
+  - Prioritise BREAKING / TODAY labeled news only
+  - Older news = low confidence
+
+GENERAL RULES (apply after claim intent check):
 1. Base verdict ONLY on the evidence above — NOT your pre-trained knowledge
 2. REFUTED if: fact-checks or ≥2 fresh news articles clearly debunk the claim
-3. SUPPORTED if: multiple credible sources confirm the claim
+3. SUPPORTED if: multiple credible sources confirm the claim exactly
 4. MISLEADING if: claim is partially true but framed deceptively
 5. UNCERTAIN if: evidence is insufficient, absent, or completely contradictory
-6. Do NOT return UNCERTAIN if there is clear recent evidence
+6. Do NOT return UNCERTAIN if there is clear recent evidence one way or another
 7. risk_flag = true if claim is about health, elections, violence, or deepfakes
 8. Confidence scoring (0–100):
    - Clear recent proof (BREAKING/RECENT): 75–95
