@@ -1,7 +1,8 @@
 // ─── API Credentials (from Vite env — never hardcoded) ────────────────────────
 const FACT_CHECK_KEY = import.meta.env.VITE_FACT_CHECK_KEY as string
-const NEWS_API_KEY   = import.meta.env.VITE_NEWS_API_KEY   as string
+// NEWS_API_KEY is used SERVER-SIDE ONLY (netlify/functions/news.js) — no VITE_ prefix
 const HF_API_TOKEN   = import.meta.env.VITE_HF_API_TOKEN   as string
+
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 export interface ClaimReview {
@@ -177,51 +178,177 @@ export async function factCheckQuery(query: string, signal?: AbortSignal): Promi
   }
 }
 
+// ─── API Keys ────────────────────────────────────────────────────────────────
+const GNEWS_API_KEY = import.meta.env.VITE_GNEWS_API_KEY as string
+
 // ─── News Cache (5-min TTL) ───────────────────────────────────────────────────
 interface NewsCacheEntry { articles: NewsArticle[]; ts: number }
-const newsCache = new Map<string, NewsCacheEntry>()
+const newsCache    = new Map<string, NewsCacheEntry>()
+const headlineCache: NewsCacheEntry = { articles: [], ts: 0 }
 const NEWS_CACHE_TTL = 5 * 60 * 1000 // 5 minutes
 
-// ─── RSS Feed Fallback ────────────────────────────────────────────────────────
-// Used when NewsAPI returns 0–1 articles. Scrapes RSS feeds from trusted sources
-// via allorigins.win proxy to bypass CORS restrictions.
-// These are India-first trusted sources that cover major Indian stories.
+// ─── Shared helpers ───────────────────────────────────────────────────────────
 
+function dedupArticles(articles: NewsArticle[]): NewsArticle[] {
+  const seenTitles = new Set<string>()
+  const seenUrls   = new Set<string>()
+  return articles.filter(a => {
+    if (!a.title || a.title === '[Removed]') return false
+    const titleKey = a.title.toLowerCase().trim().slice(0, 80)
+    const urlKey   = a.url.toLowerCase().split('?')[0]
+    if (seenTitles.has(titleKey) || seenUrls.has(urlKey)) return false
+    seenTitles.add(titleKey)
+    seenUrls.add(urlKey)
+    return true
+  })
+}
+
+function sortByDate(articles: NewsArticle[]): NewsArticle[] {
+  return [...articles].sort(
+    (a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime()
+  )
+}
+
+function olderThanHours(publishedAt: string, hours: number): boolean {
+  return (Date.now() - new Date(publishedAt).getTime()) > hours * 3_600_000
+}
+
+function safeFetchJson<T>(url: string, timeoutMs: number, signal?: AbortSignal): Promise<T> {
+  const ctrl = new AbortController()
+  const tid  = setTimeout(() => ctrl.abort(), timeoutMs)
+  signal?.addEventListener('abort', () => ctrl.abort(), { once: true })
+  return fetch(url, { signal: ctrl.signal })
+    .then(r => { clearTimeout(tid); if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json() as Promise<T> })
+    .catch(e => { clearTimeout(tid); throw e })
+}
+
+// ─── SOURCE 1: GNews Search API ───────────────────────────────────────────────
+// CORS-safe: gnews.io allows browser requests.
+// Supports both search and top-headlines modes.
+
+export async function fetchGNewsSearch(
+  query:  string,
+  signal?: AbortSignal
+): Promise<NewsArticle[]> {
+  const key = GNEWS_API_KEY
+  if (!key || key === 'YOUR_GNEWS_KEY_HERE') return []
+
+  const q   = encodeURIComponent(query.slice(0, 100))
+  const url = `https://gnews.io/api/v4/search?q=${q}&lang=en&country=in&max=10&sortby=publishedAt&apikey=${key}`
+
+  try {
+    interface GNewsResponse {
+      articles?: Array<{
+        title: string; description: string | null; url: string;
+        source: { name: string }; publishedAt: string; image?: string | null
+      }>
+    }
+    const data = await safeFetchJson<GNewsResponse>(url, 8000, signal)
+    return (data.articles ?? [])
+      .filter(a => a.title && a.url)
+      .map(a => ({
+        title:       a.title.trim(),
+        description: a.description,
+        url:         a.url,
+        source:      { name: a.source?.name ?? 'GNews' },
+        publishedAt: a.publishedAt,
+        urlToImage:  a.image ?? null,
+      }))
+  } catch (e) {
+    console.warn('[GNews Search] failed:', (e as Error).message)
+    return []
+  }
+}
+
+export async function fetchGNewsHeadlines(
+  categories: string[] = ['general', 'health', 'technology', 'nation'],
+  signal?: AbortSignal
+): Promise<NewsArticle[]> {
+  const key = GNEWS_API_KEY
+  if (!key || key === 'YOUR_GNEWS_KEY_HERE') return []
+
+  interface GNewsResponse {
+    articles?: Array<{
+      title: string; description: string | null; url: string;
+      source: { name: string }; publishedAt: string; image?: string | null
+    }>
+  }
+
+  const results = await Promise.allSettled(
+    categories.map(cat => {
+      const url = `https://gnews.io/api/v4/top-headlines?category=${cat}&lang=en&country=in&max=10&apikey=${key}`
+      return safeFetchJson<GNewsResponse>(url, 8000, signal)
+    })
+  )
+
+  const all: NewsArticle[] = []
+  for (const r of results) {
+    if (r.status === 'fulfilled') {
+      for (const a of r.value.articles ?? []) {
+        if (!a.title || !a.url) continue
+        all.push({
+          title:       a.title.trim(),
+          description: a.description,
+          url:         a.url,
+          source:      { name: a.source?.name ?? 'GNews' },
+          publishedAt: a.publishedAt,
+          urlToImage:  a.image ?? null,
+        })
+      }
+    }
+  }
+
+  // Only last 24 hours for Live Radar
+  return dedupArticles(sortByDate(all))
+    .filter(a => !olderThanHours(a.publishedAt, 24))
+    .slice(0, 20)
+}
+
+// ─── SOURCE 2: NewsAPI via Netlify Serverless Function ────────────────────────
+// NewsAPI blocks browser requests (CORS / 426 error).
+// The Netlify function at /.netlify/functions/news proxies it server-side.
+
+async function fetchNetlifyNews(
+  query:  string,
+  signal?: AbortSignal
+): Promise<NewsArticle[]> {
+  try {
+    interface NetlifyNewsResponse { articles?: NewsArticle[]; error?: string }
+    const q   = encodeURIComponent(query.slice(0, 100))
+    const url = `/.netlify/functions/news?q=${q}`
+    const data = await safeFetchJson<NetlifyNewsResponse>(url, 8000, signal)
+    if (data.error) console.warn('[Netlify/news]', data.error)
+    return data.articles ?? []
+  } catch (e) {
+    // Not deployed locally — this is expected in dev
+    console.info('[Netlify/news] not available (local dev):', (e as Error).message)
+    return []
+  }
+}
+
+// ─── SOURCE 3: RSS Feed Fallback ─────────────────────────────────────────────
 interface RSSFeed { name: string; url: string; tier: number }
 
 const RSS_FEEDS: RSSFeed[] = [
-  // Tier 3: Dedicated fact-checkers
   { name: 'PIB Fact Check',  tier: 3, url: 'https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3' },
-  // Tier 2: Major Indian outlets
   { name: 'The Hindu',       tier: 2, url: 'https://www.thehindu.com/news/national/feeder/default.rss' },
   { name: 'NDTV',            tier: 2, url: 'https://feeds.feedburner.com/ndtvnews-india-news' },
   { name: 'India Today',     tier: 2, url: 'https://www.indiatoday.in/rss/1206514' },
-  // Tier 1: International
   { name: 'Reuters India',   tier: 1, url: 'https://feeds.reuters.com/reuters/INtopNews' },
   { name: 'BBC South Asia',  tier: 1, url: 'http://feeds.bbci.co.uk/news/world/south_asia/rss.xml' },
 ]
 
 function parseRSSXML(xml: string, sourceName: string): NewsArticle[] {
   const items: NewsArticle[] = []
-  // Match <item> blocks
   const itemMatches = xml.match(/<item[\s\S]*?<\/item>/g) ?? []
   for (const item of itemMatches.slice(0, 8)) {
-    const title       = item.match(/<title><!\[CDATA\[([\s\S]*?)\]\]><\/title>|<title>([\s\S]*?)<\/title>/)?.[1] || ''
-    const link        = item.match(/<link>([\s\S]*?)<\/link>|<guid[^>]*>(https?:\/\/[^<]+)<\/guid>/)?.[1]?.trim() || ''
-    const description = item.match(/<description><!\[CDATA\[([\s\S]*?)\]\]><\/description>|<description>([\s\S]*?)<\/description>/)?.[1]
-              ?.replace(/<[^>]+>/g, '').trim() || null
-    const pubDate     = item.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] || new Date().toISOString()
-
+    const title       = (item.match(/<title><!\[CDATA\[([\s\S]*?)\]\]><\/title>|<title>([\s\S]*?)<\/title>/)?.[1] ?? '').replace(/<[^>]+>/g, '').trim()
+    const link        = item.match(/<link>([\s\S]*?)<\/link>|<guid[^>]*>(https?:\/\/[^<]+)<\/guid>/)?.[1]?.trim() ?? ''
+    const description = (item.match(/<description><!\[CDATA\[([\s\S]*?)\]\]><\/description>|<description>([\s\S]*?)<\/description>/)?.[1] ?? '').replace(/<[^>]+>/g, '').trim() || null
+    const pubDate     = item.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] ?? new Date().toISOString()
     if (!title || !link) continue
-
     try {
-      items.push({
-        title:       title.replace(/<[^>]+>/g, '').trim(),
-        description: description?.slice(0, 200) || null,
-        url:         link,
-        source:      { name: sourceName },
-        publishedAt: new Date(pubDate).toISOString(),
-      })
+      items.push({ title, description: description?.slice(0, 200) ?? null, url: link, source: { name: sourceName }, publishedAt: new Date(pubDate).toISOString() })
     } catch { /* invalid date */ }
   }
   return items
@@ -234,165 +361,77 @@ async function fetchRSSFallback(query: string, signal?: AbortSignal): Promise<Ne
   const results = await Promise.allSettled(
     RSS_FEEDS.map(async (feed) => {
       const ctrl = new AbortController()
-      const tid = setTimeout(() => ctrl.abort(), 5000)
-      signal?.addEventListener('abort', () => ctrl.abort())
+      const tid  = setTimeout(() => ctrl.abort(), 5000)
+      signal?.addEventListener('abort', () => ctrl.abort(), { once: true })
       try {
         const proxyUrl = `https://api.allorigins.win/get?url=${encodeURIComponent(feed.url)}`
-        const res = await fetch(proxyUrl, { signal: ctrl.signal })
+        const res   = await fetch(proxyUrl, { signal: ctrl.signal })
         clearTimeout(tid)
         if (!res.ok) return []
-        const data = await res.json()
+        const data     = await res.json()
         const articles = parseRSSXML(data.contents ?? '', feed.name)
-        // Filter to articles relevant to query (must contain at least 1 query word)
-        return articles.filter(a => {
-          const text = `${a.title} ${a.description ?? ''}`.toLowerCase()
-          return queryWords.some(w => text.includes(w))
-        })
-      } catch {
-        clearTimeout(tid)
-        return []
-      }
+        return articles.filter(a => queryWords.some(w => `${a.title} ${a.description ?? ''}`.toLowerCase().includes(w)))
+      } catch { clearTimeout(tid); return [] }
     })
   )
 
   const all: NewsArticle[] = []
-  for (const r of results) {
-    if (r.status === 'fulfilled') all.push(...r.value)
-  }
-
-  // Deduplicate and sort by date (most recent first)
-  const seen = new Set<string>()
-  return all
-    .filter(a => a.title && !seen.has(a.title) && seen.add(a.title))
-    .sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime())
-    .slice(0, 8)
+  for (const r of results) { if (r.status === 'fulfilled') all.push(...r.value) }
+  return dedupArticles(sortByDate(all)).slice(0, 8)
 }
 
-// ─── News API — Prioritized date waterfall ────────────────────────────────────
-// Strategy: try 24h first → 7 days → 30 days → all-time
-// Each window that returns ≥ 2 articles wins immediately (fast-path)
-// Falls back to allorigins CORS proxy if direct request fails (localhost dev)
-export async function fetchRelatedNews(query: string, signal?: AbortSignal): Promise<NewsArticle[]> {
-  const cacheKey = query.slice(0, 80).toLowerCase()
+// ─── CENTRAL `fetchNewsData` — Tri-source merger ──────────────────────────────
+//
+// Pipeline:
+//   1. GNews API (frontend, CORS-safe)       — primary
+//   2. Netlify / NewsAPI proxy (server-side) — secondary
+//   Both called in parallel via Promise.all
+//   3. RSS feeds (allorigins proxy)          — fallback if <3 results
+//
+// Returns: deduplicated, sorted-by-date array. Cached 5 minutes.
+
+export async function fetchNewsData(
+  query:  string,
+  signal?: AbortSignal
+): Promise<NewsArticle[]> {
+  const cacheKey = query.slice(0, 100).toLowerCase()
   const cached = newsCache.get(cacheKey)
-  if (cached && Date.now() - cached.ts < NEWS_CACHE_TTL) {
-    return cached.articles
+  if (cached && Date.now() - cached.ts < NEWS_CACHE_TTL) return cached.articles
+
+  // Parallel: GNews + Netlify/NewsAPI
+  const [gnewsArticles, netlifyArticles] = await Promise.all([
+    fetchGNewsSearch(query, signal).catch(() => [] as NewsArticle[]),
+    fetchNetlifyNews(query, signal).catch(() => [] as NewsArticle[]),
+  ])
+
+  let merged = dedupArticles(sortByDate([...gnewsArticles, ...netlifyArticles]))
+
+  // Prefer last 48h; fall back to any date if insufficient
+  const recent48 = merged.filter(a => !olderThanHours(a.publishedAt, 48))
+  if (recent48.length >= 2) {
+    merged = recent48.slice(0, 10)
+  } else {
+    merged = merged.slice(0, 10)
   }
 
-  const q   = encodeURIComponent(query.slice(0, 100))
-  const key = NEWS_API_KEY
-  const now = new Date()
-
-  const dateStr = (daysBack: number) =>
-    new Date(now.getTime() - daysBack * 86400000).toISOString().slice(0, 10)
-
-  const todayStr = now.toISOString().slice(0, 10)
-
-  const buildDirectUrl = (from: string, to: string, sortBy = 'publishedAt') =>
-    `https://newsapi.org/v2/everything?q=${q}&from=${from}&to=${to}&sortBy=${sortBy}&pageSize=10&language=en&apiKey=${key}`
-
-  const buildProxyUrl = (directUrl: string) =>
-    `https://api.allorigins.win/get?url=${encodeURIComponent(directUrl)}`
-
-  const fetchWindow = async (from: string, to: string, sortBy = 'publishedAt'): Promise<NewsArticle[]> => {
-    const direct = buildDirectUrl(from, to, sortBy)
-    const ctrl = new AbortController()
-    const tid = setTimeout(() => ctrl.abort(), 8000)
-    signal?.addEventListener('abort', () => ctrl.abort())
-
+  // RSS fallback if still too few
+  if (merged.length < 3) {
     try {
-      const res = await fetch(direct, { signal: ctrl.signal })
-      clearTimeout(tid)
-      if (res.ok) {
-        const data = await res.json()
-        return (data.articles ?? []) as NewsArticle[]
-      }
-    } catch {
-      clearTimeout(tid)
-    }
-
-    // Proxy fallback
-    try {
-      const ctrl2 = new AbortController()
-      const tid2 = setTimeout(() => ctrl2.abort(), 8000)
-      signal?.addEventListener('abort', () => ctrl2.abort())
-      const res = await fetch(buildProxyUrl(direct), { signal: ctrl2.signal })
-      clearTimeout(tid2)
-      if (!res.ok) return []
-      const wrapper = await res.json()
-      const data = JSON.parse(wrapper.contents ?? '{}')
-      return (data.articles ?? []) as NewsArticle[]
-    } catch {
-      return []
-    }
+      const rss = await fetchRSSFallback(query, signal)
+      merged = dedupArticles(sortByDate([...merged, ...rss])).slice(0, 10)
+      if (rss.length > 0) console.info(`[RSS Fallback] +${rss.length} articles`)
+    } catch (e) { console.warn('[RSS Fallback]', e) }
   }
 
-  const dedup = (articles: NewsArticle[]) => {
-    const seen = new Set<string>()
-    return articles.filter(a =>
-      a.title && a.title !== '[Removed]' && !seen.has(a.title) && seen.add(a.title)
-    )
-  }
-
-  let result: NewsArticle[] = []
-
-  try {
-    // ── Priority 1: Last 24–48 hours (most recent) ──────────────────────
-    const h48 = await fetchWindow(dateStr(2), todayStr, 'publishedAt')
-    const recent48 = dedup(h48)
-    if (recent48.length >= 2) {
-      result = recent48.slice(0, 8)
-    } else {
-      // ── Priority 2: Last 7 days ──────────────────────────────────────
-      const [w7relevancy, w7recent] = await Promise.all([
-        fetchWindow(dateStr(7), todayStr, 'relevancy'),
-        fetchWindow(dateStr(7), todayStr, 'publishedAt'),
-      ])
-      const week7 = dedup([...w7relevancy, ...w7recent])
-      if (week7.length >= 2) {
-        result = week7.slice(0, 8)
-      } else {
-        // ── Priority 3: Last 30 days ─────────────────────────────────
-        const [m1relevancy, m1recent] = await Promise.all([
-          fetchWindow(dateStr(30), todayStr, 'relevancy'),
-          fetchWindow(dateStr(30), todayStr, 'publishedAt'),
-        ])
-        const month1 = dedup([...m1relevancy, ...m1recent])
-        if (month1.length >= 1) {
-          result = month1.slice(0, 8)
-        } else {
-          // ── Priority 4: Older archive (up to 1 year) ─────────────
-          const archive = await fetchWindow(dateStr(365), dateStr(30), 'relevancy')
-          result = dedup(archive).slice(0, 8)
-        }
-      }
-    }
-  } catch (e) {
-    console.warn('News API:', e)
-    result = []
-  }
-
-  // ── Priority 5: RSS Feed Fallback ────────────────────────────────────────
-  // Trigger when: NewsAPI returned 0–1 articles (key word: not enough signal)
-  if (result.length <= 1) {
-    try {
-      const rssArticles = await fetchRSSFallback(query, signal)
-      if (rssArticles.length > 0) {
-        // Merge: NewsAPI + RSS, dedup, sort by date
-        const merged = dedup([...result, ...rssArticles])
-          .sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime())
-        result = merged.slice(0, 8)
-        console.info(`[RSS Fallback] Supplemented ${rssArticles.length} article(s) from trusted RSS feeds`)
-      }
-    } catch (e) {
-      console.warn('[RSS Fallback] failed:', e)
-    }
-  }
-
-  // Cache result
-  newsCache.set(cacheKey, { articles: result, ts: Date.now() })
-  return result
+  newsCache.set(cacheKey, { articles: merged, ts: Date.now() })
+  return merged
 }
+
+// Keep `fetchRelatedNews` as a backward-compatible alias
+export const fetchRelatedNews = fetchNewsData
+
+
+
 
 // ─── Trending India fact-check topics ────────────────────────────────────────
 export async function fetchTrendingIndiaTopics(): Promise<FactCheckClaim[]> {

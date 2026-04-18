@@ -15,6 +15,7 @@ export interface MapHotspot {
   claim: string
   lng: number
   lat: number
+  url?: string         // optional: direct link to source article
 }
 
 interface IndiaMapProps {

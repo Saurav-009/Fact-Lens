@@ -1,158 +1,274 @@
-import { useState, useEffect, useCallback } from 'react'
+/**
+ * LiveRadar.tsx — Real-time India Mis-info Radar
+ *
+ * Data sources:
+ *  - Primary: GNews Top Headlines API (last 24h, via VITE_GNEWS_API_KEY)
+ *  - Fallback: Google Fact Check API trending claims
+ *  - Auto-refresh: every 45 seconds
+ *
+ * India Map: dynamic hotspots extracted from article text using location matcher
+ */
+
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useVerify } from '../context/VerifyContext'
 import {
-  fetchTrendingIndiaTopics, ratingToVerdict,
-  factCheckQuery, analyzeSentiment, fetchRelatedNews,
-  detectCategory,
+  fetchGNewsHeadlines, fetchTrendingIndiaTopics,
+  factCheckQuery, analyzeSentiment, fetchNewsData,
+  detectCategory, ratingToVerdict,
 } from '../services/api'
 import { runFactEngine } from '../services/factEngine'
-import type { FactCheckClaim } from '../services/api'
+import type { NewsArticle, FactCheckClaim } from '../services/api'
 import type { VerificationEntry } from '../context/VerifyContext'
 import SharedLayout from '../components/SharedLayout'
 import IndiaMap from '../components/IndiaMap'
 import type { MapHotspot } from '../components/IndiaMap'
 
-// Geographic hotspots — [lng, lat] WGS-84 coordinates for each Indian state.
-const MAP_HOTSPOTS: MapHotspot[] = [
-  { label: 'J&K / Ladakh',      colorHex: '#ba1a1a', pingClass: 'bg-error',     lng: 76.5,  lat: 34.0,  claim: 'Deepfake border skirmish video viral on WhatsApp' },
-  { label: 'Delhi NCR',         colorHex: '#ba1a1a', pingClass: 'bg-error',     lng: 77.1,  lat: 28.6,  claim: 'AI-generated PM Modi announcement spreading on X' },
-  { label: 'Rajasthan',         colorHex: '#004d64', pingClass: 'bg-primary',   lng: 74.0,  lat: 26.5,  claim: 'Fabricated water crisis report circulates on Telegram' },
-  { label: 'Uttar Pradesh',     colorHex: '#ba1a1a', pingClass: 'bg-error',     lng: 80.9,  lat: 26.8,  claim: 'Manipulated election results graphic viral on Instagram' },
-  { label: 'Bihar',             colorHex: '#526167', pingClass: 'bg-secondary', lng: 85.3,  lat: 25.6,  claim: 'Cyclone damage figures inflated 10× in viral posts' },
-  { label: 'West Bengal',       colorHex: '#ba1a1a', pingClass: 'bg-error',     lng: 87.8,  lat: 23.0,  claim: 'Health mis-info storm hits Bengal channels on WhatsApp' },
-  { label: 'North-East India',  colorHex: '#526167', pingClass: 'bg-secondary', lng: 93.0,  lat: 26.2,  claim: 'Ethnic tension rumours spreading in NE states via Telegram' },
-  { label: 'Madhya Pradesh',    colorHex: '#526167', pingClass: 'bg-secondary', lng: 78.6,  lat: 22.9,  claim: 'Old political video misrepresented as current rally' },
-  { label: 'Maharashtra',       colorHex: '#004d64', pingClass: 'bg-primary',   lng: 75.7,  lat: 19.7,  claim: 'Fake dengue cure spreading via WhatsApp across Maharashtra' },
-  { label: 'Karnataka',         colorHex: '#ba1a1a', pingClass: 'bg-error',     lng: 75.7,  lat: 15.3,  claim: 'False tax relief claim deepfake video spreading on X' },
-  { label: 'Andhra / Telangana',colorHex: '#004d64', pingClass: 'bg-primary',   lng: 79.7,  lat: 17.4,  claim: 'Fabricated GDP collapse story circulates on Telegram' },
-  { label: 'Tamil Nadu',        colorHex: '#526167', pingClass: 'bg-secondary', lng: 78.7,  lat: 11.1,  claim: 'Old Delhi flood video relabelled as 2024 Chennai flooding' },
-  { label: 'Kerala',            colorHex: '#004d64', pingClass: 'bg-primary',   lng: 76.3,  lat:  9.9,  claim: 'Fake govt health advisory circulating on WhatsApp' },
-  { label: 'Gujarat',           colorHex: '#526167', pingClass: 'bg-secondary', lng: 71.8,  lat: 22.3,  claim: 'Financial scam rumours targeting UPI users in Gujarat' },
+// ─── India Location Matcher ────────────────────────────────────────────────────
+// Maps state/city names in article text to WGS-84 coordinates.
+
+const INDIA_LOCATIONS: { patterns: string[]; label: string; lng: number; lat: number }[] = [
+  { patterns: ['delhi', 'new delhi', 'ncr', 'gurgaon', 'noida', 'faridabad'],  label: 'Delhi NCR',        lng: 77.1,  lat: 28.6 },
+  { patterns: ['mumbai', 'bombay', 'thane', 'navi mumbai', 'pune'],             label: 'Maharashtra',      lng: 75.7,  lat: 19.7 },
+  { patterns: ['bengaluru', 'bangalore', 'karnataka', 'mysuru', 'mangaluru'],   label: 'Karnataka',        lng: 75.7,  lat: 15.3 },
+  { patterns: ['chennai', 'tamil nadu', 'coimbatore', 'madurai', 'trichy'],     label: 'Tamil Nadu',       lng: 78.7,  lat: 11.1 },
+  { patterns: ['hyderabad', 'telangana', 'andhra', 'vijayawada', 'vizag'],      label: 'Andhra/Telangana', lng: 79.7,  lat: 17.4 },
+  { patterns: ['kolkata', 'west bengal', 'howrah', 'asansol'],                  label: 'West Bengal',      lng: 87.8,  lat: 23.0 },
+  { patterns: ['ahmedabad', 'gujarat', 'surat', 'vadodara', 'rajkot'],          label: 'Gujarat',          lng: 71.8,  lat: 22.3 },
+  { patterns: ['jaipur', 'rajasthan', 'jodhpur', 'udaipur', 'ajmer'],           label: 'Rajasthan',        lng: 74.0,  lat: 26.5 },
+  { patterns: ['lucknow', 'uttar pradesh', 'kanpur', 'agra', 'varanasi', 'prayagraj'], label: 'Uttar Pradesh', lng: 80.9,  lat: 26.8 },
+  { patterns: ['patna', 'bihar', 'gaya', 'muzaffarpur'],                        label: 'Bihar',            lng: 85.3,  lat: 25.6 },
+  { patterns: ['bhopal', 'madhya pradesh', 'indore', 'jabalpur', 'gwalior'],    label: 'Madhya Pradesh',   lng: 78.6,  lat: 22.9 },
+  { patterns: ['chandigarh', 'punjab', 'amritsar', 'ludhiana'],                 label: 'Punjab',           lng: 75.9,  lat: 30.7 },
+  { patterns: ['bhubaneswar', 'odisha', 'cuttack', 'rourkela'],                 label: 'Odisha',           lng: 85.8,  lat: 20.4 },
+  { patterns: ['guwahati', 'assam', 'northeast', 'manipur', 'nagaland', 'arunachal'], label: 'North-East', lng: 93.0,  lat: 26.2 },
+  { patterns: ['thiruvananthapuram', 'kerala', 'kochi', 'kozhikode'],           label: 'Kerala',           lng: 76.3,  lat:  9.9 },
+  { patterns: ['jammu', 'kashmir', 'ladakh', 'srinagar', 'j&k'],               label: 'J&K / Ladakh',     lng: 76.5,  lat: 34.0 },
+  { patterns: ['raipur', 'chhattisgarh'],                                        label: 'Chhattisgarh',     lng: 81.6,  lat: 21.3 },
+  { patterns: ['ranchi', 'jharkhand'],                                            label: 'Jharkhand',        lng: 85.3,  lat: 23.4 },
+  { patterns: ['dehradun', 'uttarakhand', 'haridwar', 'rishikesh'],             label: 'Uttarakhand',      lng: 78.1,  lat: 30.3 },
 ]
 
-const PLATFORM_FILTERS = ['All Platforms', 'X (Twitter)', 'WhatsApp', 'Instagram', 'Telegram', 'Web Portal']
+const VERDICT_COLORS: Record<string, string> = {
+  REFUTED:   '#ba1a1a',
+  SUPPORTED: '#1a7a1a',
+  UNCERTAIN: '#526167',
+  MISLEADING:'#b45309',
+}
+
+function extractLocationsFromArticle(article: NewsArticle): typeof INDIA_LOCATIONS[0][] {
+  const text = `${article.title} ${article.description ?? ''}`.toLowerCase()
+  return INDIA_LOCATIONS.filter(loc =>
+    loc.patterns.some(p => text.includes(p))
+  )
+}
+
+function articlesToHotspots(articles: NewsArticle[]): MapHotspot[] {
+  const hotspots: MapHotspot[] = []
+  const usedCoords = new Set<string>()
+
+  for (const article of articles) {
+    const locs = extractLocationsFromArticle(article)
+    for (const loc of locs.slice(0, 1)) { // 1 hotspot per article
+      const coordKey = `${loc.lng.toFixed(1)},${loc.lat.toFixed(1)}`
+      if (usedCoords.has(coordKey)) continue
+      usedCoords.add(coordKey)
+
+      hotspots.push({
+        label:     loc.label,
+        colorHex:  VERDICT_COLORS.UNCERTAIN,
+        pingClass: 'bg-secondary',
+        claim:     article.title.slice(0, 120),
+        lng:       loc.lng,
+        lat:       loc.lat,
+        url:       article.url,
+      })
+      if (hotspots.length >= 12) break
+    }
+    if (hotspots.length >= 12) break
+  }
+
+  return hotspots
+}
+
+// ─── Virality Score ───────────────────────────────────────────────────────────
+// Computed from recency + source tier. Range 20–100.
+
+function computeViralScore(article: NewsArticle): number {
+  const ageHours = (Date.now() - new Date(article.publishedAt).getTime()) / 3_600_000
+  const recencyScore = ageHours < 1 ? 40 : ageHours < 3 ? 30 : ageHours < 6 ? 20 : ageHours < 12 ? 12 : 5
+
+  const sourceName = article.source.name.toLowerCase()
+  const tier1 = ['reuters', 'bbc', 'associated press', 'bloomberg', 'al jazeera']
+  const tier2 = ['ndtv', 'the hindu', 'india today', 'times of india', 'hindustan times']
+  const tier3 = ['pib', 'boom', 'altnews', 'factly', 'vishvasnews', 'newschecker']
+  const sourceScore = tier3.some(s => sourceName.includes(s)) ? 15
+    : tier1.some(s => sourceName.includes(s)) ? 12
+    : tier2.some(s => sourceName.includes(s)) ? 9 : 4
+
+  // Deterministic noise from title (0–15)
+  let h = 0
+  for (let i = 0; i < article.title.length; i++) h = (h * 31 + article.title.charCodeAt(i)) | 0
+  const noise = 20 + Math.abs(h % 20)
+
+  return Math.min(99, recencyScore + sourceScore + noise)
+}
+
+function formatImpressions(score: number): string {
+  // Simulated impressions derived from viral score
+  const base = 100 + score * 80
+  return base >= 1000 ? `${(base / 1000).toFixed(1)}M` : `${base}K`
+}
+
+function timeAgo(publishedAt: string): string {
+  const mins = Math.floor((Date.now() - new Date(publishedAt).getTime()) / 60000)
+  if (mins < 1)  return 'Just now'
+  if (mins < 60) return `${mins}m ago`
+  const hrs = Math.floor(mins / 60)
+  if (hrs < 24)  return `${hrs}h ago`
+  return `${Math.floor(hrs / 24)}d ago`
+}
+
+// ─── Static fallback card shape (before GNews loads) ──────────────────────────
+
+const PLATFORMS = ['GNews', 'The Hindu', 'NDTV', 'Reuters', 'PIB', 'India Today', 'BBC']
 
 const VERDICT_STYLE = {
-  REFUTED:   { cls: 'bg-error text-on-error',                       icon: 'cancel' },
-  SUPPORTED: { cls: 'bg-tertiary text-on-tertiary',                  icon: 'check_circle' },
+  REFUTED:   { cls: 'bg-error text-on-error',                        icon: 'cancel' },
+  SUPPORTED: { cls: 'bg-tertiary text-on-tertiary',                   icon: 'check_circle' },
   UNCERTAIN: { cls: 'bg-secondary-fixed-dim text-on-secondary-fixed', icon: 'help' },
-  MISLEADING:{ cls: 'bg-amber-500 text-white',                       icon: 'warning' },
-}
+  MISLEADING:{ cls: 'bg-amber-500 text-white',                        icon: 'warning' },
+} as const
 
-// Returns a deterministic number 0–9999 from text (used as impressions value)
-function rawImpressionsNum(text: string, seed = 0): number {
-  let h = seed
-  for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) | 0
-  return 500 + Math.abs(h % 9500) // range: 500 – 10000K
-}
-
-function formatImpressions(n: number): string {
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}M`
-  return `${n}K`
-}
-
-function stableScore(text: string, base = 40, range = 55) {
-  let h = 0
-  for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) | 0
-  return base + Math.abs(h % range)
-}
-
-// Build a card list, optionally with a seed offset so refresh changes order
-function buildCards(
-  trending: FactCheckClaim[],
-  shuffleSeed: number
-): {
-  claim: FactCheckClaim
-  headline: string
-  platform: string
-  publisher: string
-  verdict: 'REFUTED' | 'SUPPORTED' | 'UNCERTAIN'
-  viralScore: number
-  impressionsNum: number
-  impressions: string
-  confidence: number
-}[] {
-  const platforms = ['WhatsApp', 'X (Twitter)', 'Instagram', 'Telegram', 'Web Portal']
-  return trending.map((c, i) => {
-    const firstReview = c.claimReview[0]
-    const verdict = firstReview ? ratingToVerdict(firstReview.textualRating) : 'UNCERTAIN' as const
-    const impressionsNum = rawImpressionsNum(c.text, shuffleSeed + i * 7)
-    // confidence: derive a stable 0–100 number from impressions
-    const confidence = 40 + Math.abs(rawImpressionsNum(c.text, shuffleSeed + 13) % 55)
-    return {
-      claim: c,
-      headline: c.text,
-      platform: platforms[(i + shuffleSeed) % platforms.length],
-      publisher: firstReview?.publisher.name ?? 'Online',
-      verdict,
-      viralScore: stableScore(c.text),
-      impressionsNum,
-      impressions: formatImpressions(impressionsNum),
-      confidence,
-    }
-  })
-}
+const PLATFORM_FILTERS = ['All Sources', 'GNews', 'The Hindu', 'NDTV', 'Reuters', 'PIB']
 
 export default function LiveRadar() {
-  const navigate  = useNavigate()
+  const navigate = useNavigate()
   const { setLoading, setCurrent, isLoading } = useVerify()
-  const [trending, setTrending]     = useState<FactCheckClaim[]>([])
-  const [loadingFeed, setLoadingFeed] = useState(true)
-  const [copilotOpen, setCopilotOpen] = useState(true)
-  const [platform, setPlatform]     = useState('All Platforms')
-  const [verifyingIdx, setVerifyingIdx] = useState<number | null>(null)
-  const [now, setNow]               = useState(new Date())
-  // shuffleSeed changes on each refresh to produce different impression-based ordering
-  const [shuffleSeed, setShuffleSeed] = useState(0)
 
+  const [headlines,   setHeadlines]   = useState<NewsArticle[]>([])
+  const [hotspots,    setHotspots]    = useState<MapHotspot[]>([])
+  const [loadingFeed, setLoadingFeed] = useState(true)
+  const [platform,    setPlatform]    = useState('All Sources')
+  const [verifyingUrl, setVerifyingUrl] = useState<string | null>(null)
+  const [now, setNow] = useState(new Date())
+  const [lastRefreshed, setLastRefreshed] = useState<Date>(new Date())
+  const [gnewsAvailable, setGnewsAvailable] = useState(true)
+
+  // Fallback trending fact-checks when GNews is unavailable
+  const [trending, setTrending] = useState<FactCheckClaim[]>([])
+
+  const abortRef = useRef<AbortController | null>(null)
+
+  // IST clock
   useEffect(() => {
     const t = setInterval(() => setNow(new Date()), 1000)
     return () => clearInterval(t)
   }, [])
 
+  // Load headlines — GNews primary, trending fact-checks fallback
+  const loadHeadlines = useCallback(async (silent = false) => {
+    if (!silent) setLoadingFeed(true)
+    abortRef.current?.abort()
+    abortRef.current = new AbortController()
+    const signal = abortRef.current.signal
+
+    try {
+      const gnews = await fetchGNewsHeadlines(
+        ['general', 'nation', 'health', 'technology'],
+        signal
+      )
+
+      if (gnews.length > 0) {
+        setGnewsAvailable(true)
+        setHeadlines(gnews)
+        setHotspots(articlesToHotspots(gnews))
+      } else {
+        // GNews key not configured → try Netlify/NewsAPI or fallback to trending FC
+        setGnewsAvailable(false)
+        const fallback = await fetchNewsData('India misinformation news', signal).catch(() => [] as NewsArticle[])
+        if (fallback.length > 0) {
+          setHeadlines(fallback)
+          setHotspots(articlesToHotspots(fallback))
+        } else {
+          // Last resort: fact-check trending claims
+          const fc = await fetchTrendingIndiaTopics().catch(() => [] as FactCheckClaim[])
+          setTrending(fc)
+        }
+      }
+      setLastRefreshed(new Date())
+    } catch (e) {
+      if ((e as Error).name !== 'AbortError') console.warn('[LiveRadar] load failed:', e)
+    } finally {
+      if (!signal.aborted) setLoadingFeed(false)
+    }
+  }, [])
+
+  // Initial load
+  useEffect(() => { loadHeadlines() }, [loadHeadlines])
+
+  // Auto-refresh every 45 seconds
   useEffect(() => {
-    setLoadingFeed(true)
-    fetchTrendingIndiaTopics()
-      .then(setTrending)
-      .finally(() => setLoadingFeed(false))
-  }, [])
+    const interval = setInterval(() => loadHeadlines(true), 45_000)
+    return () => clearInterval(interval)
+  }, [loadHeadlines])
 
-  // Refresh: fetch new data AND give new seed so sort order changes
-  const handleRefresh = useCallback(() => {
-    setLoadingFeed(true)
-    setShuffleSeed(s => s + Date.now() % 1000) // new seed each refresh
-    fetchTrendingIndiaTopics()
-      .then(setTrending)
-      .finally(() => setLoadingFeed(false))
-  }, [])
+  const handleRefresh = () => loadHeadlines(false)
 
-  // Build and sort cards by impressions (high → low) — changes on each refresh
-  const allCards = buildCards(trending, shuffleSeed)
-    .sort((a, b) => b.impressionsNum - a.impressionsNum)
+  // Build unified feed cards
+  const feedCards = headlines
+    .filter(a => platform === 'All Sources' || a.source.name === platform)
+    .map(a => ({
+      headline:    a.title,
+      source:      a.source.name,
+      url:         a.url,
+      publishedAt: a.publishedAt,
+      viralScore:  computeViralScore(a),
+      impressions: formatImpressions(computeViralScore(a)),
+      timeAgo:     timeAgo(a.publishedAt),
+      verdict:     'UNCERTAIN' as keyof typeof VERDICT_STYLE,
+      description: a.description,
+    }))
+    .sort((a, b) => b.viralScore - a.viralScore)
 
-  const filteredCards = platform === 'All Platforms'
-    ? allCards
-    : allCards.filter(c => c.platform === platform)
+  // Fallback cards from trending fact-checks (when GNews unavailable)
+  const fallbackCards = trending.map((c, i) => {
+    const firstReview = c.claimReview[0]
+    const rawVerdict  = firstReview ? ratingToVerdict(firstReview.textualRating) : 'UNCERTAIN'
+    const verdict = rawVerdict as keyof typeof VERDICT_STYLE
+    return {
+      headline:    c.text.slice(0, 140),
+      source:      firstReview?.publisher.name ?? 'Fact Checker',
+      url:         firstReview?.url ?? '#',
+      publishedAt: firstReview?.reviewDate ?? new Date().toISOString(),
+      viralScore:  65 + (i % 30),
+      impressions: `${2 + i}M`,
+      timeAgo:     'recent',
+      verdict,
+      description: null as string | null,
+    }
+  })
 
-  const refutedCount = allCards.filter(c => c.verdict === 'REFUTED').length
+  const displayCards = feedCards.length > 0 ? feedCards : fallbackCards
+  const refutedCount = displayCards.filter(c => c.verdict === 'REFUTED').length
 
-  // Verify a trending claim and navigate to Verdict page
-  const handleVerifyClaim = async (card: typeof allCards[0], idx: number) => {
-    setVerifyingIdx(idx)
+  // Verify a headline and navigate to Verdict page
+  const handleVerifyArticle = async (card: typeof displayCards[0]) => {
+    setVerifyingUrl(card.url)
     setLoading(true)
     try {
       const text = card.headline
       const [fcRes, sentRes, newsRes] = await Promise.all([
         factCheckQuery(text),
         analyzeSentiment(text),
-        fetchRelatedNews(text),
+        fetchNewsData(text),
       ])
-      const claims  = fcRes.claims ?? []
+      const claims = fcRes.claims ?? []
       const structured = runFactEngine(text, claims, newsRes, sentRes)
+
       const entry: VerificationEntry = {
-        id: `vcr-${Date.now()}`,
-        claim: text.length > 200 ? text.slice(0, 200) + '\u2026' : text,
+        id:                `vcr-${Date.now()}`,
+        claim:             text.length > 200 ? text.slice(0, 200) + '…' : text,
         verdict:           structured.verdict,
         confidence:        structured.credibility_score,
         credibility_score: structured.credibility_score,
@@ -164,36 +280,117 @@ export default function LiveRadar() {
         topic:             structured.topic,
         evidence_log:      structured.evidence_log,
         claims,
-        sentiment: sentRes,
-        news: newsRes,
-        category: detectCategory(text),
-        source: card.platform,
-        timestamp: new Date().toISOString(),
+        sentiment:         sentRes,
+        news:              newsRes,
+        category:          detectCategory(text),
+        source:            card.source,
+        timestamp:         new Date().toISOString(),
+        reality_check:     structured.reality_check,
+        evidence_count:    structured.evidence_count,
+        news_count:        structured.news_count,
       }
       setCurrent(entry)
       navigate('/verdict')
     } finally {
       setLoading(false)
-      setVerifyingIdx(null)
+      setVerifyingUrl(null)
     }
+  }
+
+  // ─── Shared card renderer ────────────────────────────────────────────────────
+  const renderCard = (card: typeof displayCards[0], i: number, compact = false) => {
+    const vs           = VERDICT_STYLE[card.verdict] ?? VERDICT_STYLE.UNCERTAIN
+    const showCybercrime = card.verdict === 'REFUTED'
+    const isVerifying    = verifyingUrl === card.url
+
+    return (
+      <div
+        key={card.url + i}
+        className={`bg-surface-container-lowest rounded-2xl overflow-hidden border transition-all ${
+          compact ? 'p-3' : 'p-4 md:p-5'
+        } ${showCybercrime ? 'border-error/30' : i === 0 ? 'border-primary/20 shadow-md' : 'border-outline-variant/10 shadow-sm'}`}
+      >
+        {/* Source + verdict */}
+        <div className="flex items-center justify-between mb-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-[10px] font-black text-outline bg-surface-container rounded-full w-5 h-5 flex items-center justify-center flex-shrink-0">
+              {i + 1}
+            </span>
+            <span className="text-[10px] font-bold text-on-surface-variant truncate">
+              {card.source} · {card.timeAgo}
+            </span>
+          </div>
+          <span className={`${vs.cls} px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest flex items-center gap-1 flex-shrink-0 ml-1`}>
+            <span className="material-symbols-outlined text-[10px]" style={{ fontVariationSettings: "'FILL' 1" }}>{vs.icon}</span>
+            {card.verdict}
+          </span>
+        </div>
+
+        {/* Headline — clicking opens source */}
+        <a
+          href={card.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="block hover:underline"
+          onClick={e => e.stopPropagation()}
+        >
+          <h3 className={`font-bold leading-snug mb-2 font-headline text-on-surface ${compact ? 'text-xs line-clamp-2' : 'text-sm line-clamp-3'}`}>
+            {card.headline}
+          </h3>
+        </a>
+
+        {/* Stats + actions */}
+        <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+          <div className="flex gap-3">
+            <div>
+              <p className="text-[9px] text-on-surface-variant uppercase font-semibold">Impressions</p>
+              <p className="text-sm font-bold text-primary">{card.impressions}</p>
+            </div>
+            <div>
+              <p className="text-[9px] text-on-surface-variant uppercase font-semibold">Viral Score</p>
+              <p className={`text-sm font-bold ${card.viralScore > 70 ? 'text-error' : 'text-primary'}`}>{card.viralScore}%</p>
+            </div>
+          </div>
+
+          <div className="flex flex-col items-end gap-1.5">
+            {showCybercrime && (
+              <a
+                href="https://cybercrime.gov.in"
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={e => e.stopPropagation()}
+                className="flex items-center gap-1 text-[9px] font-bold text-error bg-error/10 border border-error/20 px-2 py-1 rounded-lg"
+              >
+                <span className="material-symbols-outlined text-[10px]" style={{ fontVariationSettings: "'FILL' 1" }}>security</span>
+                Report
+              </a>
+            )}
+            <button
+              disabled={isLoading && isVerifying}
+              onClick={() => handleVerifyArticle(card)}
+              className="text-[11px] font-bold text-primary border border-primary/30 px-3 py-1.5 rounded-xl hover:bg-primary/5 transition-colors flex items-center gap-1 disabled:opacity-60"
+            >
+              {isLoading && isVerifying
+                ? <><span className="material-symbols-outlined text-xs animate-spin">sync</span>…</>
+                : <>Verify <span className="material-symbols-outlined text-xs">arrow_forward</span></>}
+            </button>
+          </div>
+        </div>
+      </div>
+    )
   }
 
   return (
     <SharedLayout activePage="live-radar" mainClassName="p-0">
       <>
-        {/* ══════════════════════════════════════════════════════
-            MOBILE LAYOUT  (< md breakpoint)
-            Full-screen vertical feed matching Stitch "Viral Radar Feed" design
-        ══════════════════════════════════════════════════════ */}
+        {/* ══════════ MOBILE ══════════ */}
         <div className="block md:hidden min-h-screen bg-surface">
 
-          {/* Mobile hero header */}
+          {/* Header */}
           <div className="px-4 pt-4 pb-3 bg-surface-container-low border-b border-slate-200/50">
             <div className="flex items-center justify-between mb-3">
               <div>
-                <h1 className="text-xl font-extrabold text-primary tracking-tight font-headline">
-                  India Mis-info Radar
-                </h1>
+                <h1 className="text-xl font-extrabold text-primary tracking-tight font-headline">India Mis-info Radar</h1>
                 <div className="flex items-center gap-2 mt-1">
                   <span className="relative flex h-2 w-2">
                     <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-error opacity-75" />
@@ -212,12 +409,12 @@ export default function LiveRadar() {
               </button>
             </div>
 
-            {/* Live stats strip */}
+            {/* Stats */}
             <div className="grid grid-cols-3 gap-2 mb-3">
               {[
-                { label: 'Active Nodes', value: '248', icon: 'hub' },
-                { label: 'Claims/Min', value: '12.4', icon: 'speed' },
-                { label: 'Hotspots', value: String(refutedCount + 3), icon: 'location_on', red: true },
+                { label: 'Live Articles', value: String(headlines.length || trending.length), icon: 'article' },
+                { label: 'Auto-refresh', value: '45s',  icon: 'schedule' },
+                { label: 'Hotspots', value: String(hotspots.length || refutedCount), icon: 'location_on', red: true },
               ].map(s => (
                 <div key={s.label} className="bg-surface-container-lowest rounded-2xl px-3 py-2.5 text-center border border-outline-variant/10">
                   <span className={`material-symbols-outlined text-sm ${s.red ? 'text-error' : 'text-primary'}`}>{s.icon}</span>
@@ -227,25 +424,39 @@ export default function LiveRadar() {
               ))}
             </div>
 
-            {/* IST clock */}
-            <div className="flex items-center gap-2 px-1">
-              <span className="material-symbols-outlined text-xs text-outline">schedule</span>
-              <span className="text-xs font-bold text-outline tabular-nums">
-                IST {now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
+            {/* IST clock + last refreshed */}
+            <div className="flex items-center justify-between px-1">
+              <div className="flex items-center gap-1">
+                <span className="material-symbols-outlined text-xs text-outline">schedule</span>
+                <span className="text-xs font-bold text-outline tabular-nums">
+                  IST {now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
+                </span>
+              </div>
+              <span className="text-[10px] text-on-surface-variant">
+                Updated {timeAgo(lastRefreshed.toISOString())}
               </span>
             </div>
           </div>
 
-          {/* Platform filter chips */}
+          {/* GNews unavailable warning */}
+          {!gnewsAvailable && feedCards.length === 0 && (
+            <div className="mx-4 my-3 p-3 bg-amber-50 border border-amber-200 rounded-2xl">
+              <p className="text-xs font-bold text-amber-800">⚠ GNews API key not configured</p>
+              <p className="text-[10px] text-amber-700 mt-1">
+                Add <code className="bg-amber-100 px-1 rounded">VITE_GNEWS_API_KEY</code> to .env (free at gnews.io).
+                Showing fact-check fallback data.
+              </p>
+            </div>
+          )}
+
+          {/* Source filter chips */}
           <div className="px-4 py-3 flex gap-2 overflow-x-auto no-scrollbar border-b border-slate-100">
             {PLATFORM_FILTERS.map(p => (
               <button
                 key={p}
                 onClick={() => setPlatform(p)}
                 className={`px-3 py-1.5 text-[11px] font-bold rounded-full whitespace-nowrap transition-all flex-shrink-0 ${
-                  platform === p
-                    ? 'bg-primary text-white shadow-sm'
-                    : 'bg-surface-container-high text-on-surface-variant'
+                  platform === p ? 'bg-primary text-white shadow-sm' : 'bg-surface-container-high text-on-surface-variant'
                 }`}
               >
                 {p}
@@ -253,132 +464,35 @@ export default function LiveRadar() {
             ))}
           </div>
 
-          {/* Quick verify search bar */}
-          <div className="px-4 py-3">
-            <div className="relative">
-              <span className="material-symbols-outlined absolute left-4 top-1/2 -translate-y-1/2 text-outline text-sm">radar</span>
-              <input
-                className="w-full pl-11 pr-4 py-3 rounded-2xl bg-surface-container-lowest border border-outline-variant/15 text-on-surface text-sm placeholder:text-outline/60 focus:ring-2 focus:ring-primary/30 outline-none"
-                placeholder="Scan a specific claim or URL…"
-                type="text"
-                onKeyDown={e => e.key === 'Enter' && navigate('/')}
-              />
-            </div>
-          </div>
-
           {/* Feed */}
-          <div className="px-4 pb-32">
+          <div className="px-4 pb-32 pt-3">
             <div className="flex items-center justify-between mb-3">
-              <h2 className="text-sm font-bold text-on-surface font-headline">Live Verification Feed</h2>
-              <span className="text-[10px] text-on-surface-variant font-semibold uppercase tracking-widest">↓ By Impressions</span>
+              <h2 className="text-sm font-bold text-on-surface font-headline">Live News Feed ({displayCards.length} articles)</h2>
+              <span className="text-[10px] text-on-surface-variant font-semibold uppercase tracking-widest">↓ By Viral Score</span>
             </div>
 
             {loadingFeed ? (
               <div className="space-y-3">
                 {[1,2,3,4].map(i => <div key={i} className="h-28 bg-surface-container-low rounded-2xl animate-pulse" />)}
               </div>
-            ) : filteredCards.length === 0 ? (
+            ) : displayCards.length === 0 ? (
               <div className="text-center py-16 text-on-surface-variant">
-                <span className="material-symbols-outlined text-4xl mb-2 block">filter_list_off</span>
-                <p className="text-sm font-semibold">No events for this platform.</p>
+                <span className="material-symbols-outlined text-4xl mb-2 block">wifi_off</span>
+                <p className="text-sm font-semibold">No articles loaded.</p>
+                <p className="text-xs mt-1">Check your GNews API key or internet connection.</p>
+                <button onClick={handleRefresh} className="mt-4 text-xs font-bold text-primary border border-primary/30 px-4 py-2 rounded-xl">
+                  Retry
+                </button>
               </div>
             ) : (
               <div className="space-y-3">
-                {filteredCards.slice(0, 10).map((card, i) => {
-                  const vs = VERDICT_STYLE[card.verdict] ?? VERDICT_STYLE.UNCERTAIN
-                  const showCybercrime = card.verdict === 'REFUTED'
-                  const isFeatured = i === 0
-
-                  return (
-                    <div
-                      key={i}
-                      className={`bg-surface-container-lowest rounded-2xl overflow-hidden border transition-all active:scale-[0.99] ${
-                        showCybercrime ? 'border-error/30' : isFeatured ? 'border-primary/20 shadow-md' : 'border-outline-variant/10 shadow-sm'
-                      }`}
-                    >
-                      {/* Featured badge on #1 */}
-                      {isFeatured && (
-                        <div className="bg-gradient-to-r from-primary to-primary-container px-4 py-1.5 flex items-center gap-2">
-                          <span className="relative flex h-2 w-2">
-                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-75" />
-                            <span className="relative inline-flex rounded-full h-2 w-2 bg-white" />
-                          </span>
-                          <span className="text-[10px] font-black text-white uppercase tracking-widest">Critical Analysis In Progress</span>
-                        </div>
-                      )}
-
-                      <div className="p-4">
-                        {/* Top: rank + platform + verdict */}
-                        <div className="flex items-center justify-between mb-2">
-                          <div className="flex items-center gap-2">
-                            <span className="text-[10px] font-black text-outline bg-surface-container rounded-full w-5 h-5 flex items-center justify-center flex-shrink-0">
-                              {i + 1}
-                            </span>
-                            <span className="text-[10px] font-bold text-on-surface-variant truncate max-w-[120px]">
-                              {card.platform} · {card.publisher}
-                            </span>
-                          </div>
-                          <span className={`${vs.cls} px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest flex items-center gap-1 flex-shrink-0`}>
-                            <span className="material-symbols-outlined text-[10px]" style={{ fontVariationSettings: "'FILL' 1" }}>{vs.icon}</span>
-                            {card.verdict}
-                          </span>
-                        </div>
-
-                        {/* Headline */}
-                        <h3 className="text-sm font-bold leading-snug mb-3 font-headline line-clamp-3 text-on-surface">
-                          {card.headline}
-                        </h3>
-
-                        {/* Stats row */}
-                        <div className="flex items-center justify-between pt-2 border-t border-slate-100">
-                          <div className="flex gap-4">
-                            <div>
-                              <p className="text-[9px] text-on-surface-variant uppercase font-semibold">Impressions</p>
-                              <p className="text-sm font-bold text-primary">{card.impressions}</p>
-                            </div>
-                            <div>
-                              <p className="text-[9px] text-on-surface-variant uppercase font-semibold">Viral Score</p>
-                              <p className={`text-sm font-bold ${card.viralScore > 70 ? 'text-error' : 'text-primary'}`}>{card.viralScore}%</p>
-                            </div>
-                          </div>
-
-                          <div className="flex flex-col items-end gap-1.5">
-                            {showCybercrime && (
-                              <a
-                                href="https://cybercrime.gov.in"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={e => e.stopPropagation()}
-                                className="flex items-center gap-1 text-[9px] font-bold text-error bg-error/10 border border-error/20 px-2 py-1 rounded-lg"
-                              >
-                                <span className="material-symbols-outlined text-[10px]" style={{ fontVariationSettings: "'FILL' 1" }}>security</span>
-                                Report
-                              </a>
-                            )}
-                            <button
-                              disabled={isLoading && verifyingIdx === i}
-                              onClick={() => handleVerifyClaim(card, i)}
-                              className="text-[11px] font-bold text-primary border border-primary/30 px-3 py-1.5 rounded-xl hover:bg-primary/5 transition-colors flex items-center gap-1 disabled:opacity-60"
-                            >
-                              {isLoading && verifyingIdx === i
-                                ? <><span className="material-symbols-outlined text-xs animate-spin">sync</span>…</>
-                                : <>Verify <span className="material-symbols-outlined text-xs">arrow_forward</span></>}
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  )
-                })}
+                {displayCards.slice(0, 12).map((card, i) => renderCard(card, i, true))}
               </div>
             )}
           </div>
         </div>
 
-        {/* ══════════════════════════════════════════════════════
-            DESKTOP LAYOUT  (≥ md breakpoint)
-            Original map + right panel split
-        ══════════════════════════════════════════════════════ */}
+        {/* ══════════ DESKTOP ══════════ */}
         <div className="hidden md:flex flex-col" style={{ height: 'calc(100vh - 64px)' }}>
 
           {/* Filters Row */}
@@ -390,23 +504,46 @@ export default function LiveRadar() {
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-error opacity-75" />
                   <span className="relative inline-flex rounded-full h-2 w-2 bg-error" />
                 </span>
-                LIVE — India Only
+                LIVE — Auto-refresh 45s
               </div>
+              <span className="text-[10px] text-on-surface-variant">
+                Updated {timeAgo(lastRefreshed.toISOString())}
+              </span>
             </div>
-            <div className="flex bg-surface-container-highest rounded-xl p-1 gap-0.5 overflow-x-auto">
-              {PLATFORM_FILTERS.map(p => (
-                <button
-                  key={p}
-                  onClick={() => setPlatform(p)}
-                  className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all whitespace-nowrap ${
-                    platform === p ? 'bg-white shadow-sm text-primary' : 'text-on-surface-variant hover:bg-white/50'
-                  }`}
-                >
-                  {p}
-                </button>
-              ))}
+            <div className="flex items-center gap-3">
+              <div className="flex bg-surface-container-highest rounded-xl p-1 gap-0.5 overflow-x-auto">
+                {PLATFORM_FILTERS.map(p => (
+                  <button
+                    key={p}
+                    onClick={() => setPlatform(p)}
+                    className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all whitespace-nowrap ${
+                      platform === p ? 'bg-white shadow-sm text-primary' : 'text-on-surface-variant hover:bg-white/50'
+                    }`}
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
+              <button
+                onClick={handleRefresh}
+                disabled={loadingFeed}
+                className="text-xs font-semibold text-primary hover:underline flex items-center gap-1 disabled:opacity-50"
+              >
+                <span className={`material-symbols-outlined text-sm ${loadingFeed ? 'animate-spin' : ''}`}>refresh</span>
+                Refresh
+              </button>
             </div>
           </div>
+
+          {/* GNews unavailable warning */}
+          {!gnewsAvailable && feedCards.length === 0 && (
+            <div className="mx-6 my-2 p-3 bg-amber-50 border border-amber-200 rounded-2xl flex items-center gap-3">
+              <span className="material-symbols-outlined text-amber-600">warning</span>
+              <div>
+                <p className="text-xs font-bold text-amber-800">GNews API key not configured — Add <code>VITE_GNEWS_API_KEY</code> to .env (free at gnews.io). Showing fact-check fallback.</p>
+              </div>
+            </div>
+          )}
 
           {/* Main Canvas */}
           <div className="flex-1 grid grid-cols-12 overflow-hidden">
@@ -417,13 +554,24 @@ export default function LiveRadar() {
                 className="absolute inset-0 opacity-[0.05] pointer-events-none z-0"
                 style={{ backgroundImage: 'radial-gradient(circle, #ffffff 1px, transparent 1px)', backgroundSize: '28px 28px' }}
               />
-              <IndiaMap
-                hotspots={MAP_HOTSPOTS}
-                onHotspotClick={(hotspot) => {
-                  // Navigate to verification page for this hotspot's claim
-                  window.open(`https://www.google.com/search?q=${encodeURIComponent(hotspot.claim)}`, '_blank', 'noopener,noreferrer')
-                }}
-              />
+              {hotspots.length > 0 ? (
+                <IndiaMap
+                  hotspots={hotspots}
+                  onHotspotClick={(hotspot) => {
+                    if ((hotspot as MapHotspot & { url?: string }).url) {
+                      window.open((hotspot as MapHotspot & { url?: string }).url!, '_blank', 'noopener,noreferrer')
+                    } else {
+                      window.open(`https://www.google.com/search?q=${encodeURIComponent(hotspot.claim)}`, '_blank', 'noopener,noreferrer')
+                    }
+                  }}
+                />
+              ) : (
+                <IndiaMap
+                  hotspots={[
+                    { label: 'India', colorHex: '#526167', pingClass: 'bg-secondary', claim: 'Loading live news from India...', lng: 78.9, lat: 22.5 }
+                  ]}
+                />
+              )}
               <div className="absolute bottom-5 left-5 right-5 flex justify-between items-end pointer-events-none">
                 <div className="bg-black/55 backdrop-blur-md p-4 rounded-2xl border border-white/10 text-white">
                   <div className="flex items-center gap-2 mb-2">
@@ -431,9 +579,9 @@ export default function LiveRadar() {
                     <span className="text-[10px] font-bold uppercase tracking-widest opacity-80">India Radar Status</span>
                   </div>
                   <div className="grid grid-cols-3 gap-4">
-                    <div><p className="text-[10px] opacity-60">Active Nodes</p><p className="text-lg font-bold font-headline">248</p></div>
-                    <div><p className="text-[10px] opacity-60">Claims/Min</p><p className="text-lg font-bold font-headline">12.4</p></div>
-                    <div><p className="text-[10px] opacity-60">Hotspots</p><p className="text-lg font-bold font-headline text-red-400">{refutedCount + 3}</p></div>
+                    <div><p className="text-[10px] opacity-60">Live Articles</p><p className="text-lg font-bold font-headline">{headlines.length || trending.length}</p></div>
+                    <div><p className="text-[10px] opacity-60">Map Hotspots</p><p className="text-lg font-bold font-headline">{hotspots.length}</p></div>
+                    <div><p className="text-[10px] opacity-60">Refresh</p><p className="text-lg font-bold font-headline text-cyan-400">45s</p></div>
                   </div>
                 </div>
                 <div className="text-right text-white">
@@ -446,87 +594,32 @@ export default function LiveRadar() {
             </div>
 
             {/* RIGHT: Live Feed Panel */}
-            <div className="col-span-5 bg-surface overflow-y-auto px-6 py-5">
-              <div className="flex items-center justify-between mb-2">
+            <div className="col-span-5 bg-surface overflow-y-auto px-5 py-5">
+              <div className="flex items-center justify-between mb-4">
                 <div>
-                  <h2 className="text-lg font-bold text-on-surface font-headline">Live Viral Events</h2>
-                  <p className="text-[10px] text-on-surface-variant mt-0.5 uppercase tracking-widest font-semibold">↓ Sorted by Impressions</p>
+                  <h2 className="text-lg font-bold text-on-surface font-headline">Live News Feed</h2>
+                  <p className="text-[10px] text-on-surface-variant mt-0.5 uppercase tracking-widest font-semibold">
+                    {displayCards.length} articles · ↓ By Viral Score
+                  </p>
                 </div>
-                <button
-                  onClick={handleRefresh}
-                  disabled={loadingFeed}
-                  className="text-xs font-semibold text-primary hover:underline flex items-center gap-1 disabled:opacity-50"
-                >
-                  <span className={`material-symbols-outlined text-xs ${loadingFeed ? 'animate-spin' : ''}`}>refresh</span>
-                  Refresh
-                </button>
               </div>
 
               {loadingFeed ? (
-                <div className="space-y-4 mt-5">
-                  {[1,2,3,4].map(i => <div key={i} className="h-32 bg-surface-container-low rounded-2xl animate-pulse" />)}
+                <div className="space-y-4">
+                  {[1,2,3,4].map(i => <div key={i} className="h-36 bg-surface-container-low rounded-2xl animate-pulse" />)}
                 </div>
-              ) : filteredCards.length === 0 ? (
-                <div className="text-center py-12 text-on-surface-variant">
-                  <span className="material-symbols-outlined text-4xl mb-2 block">filter_list_off</span>
-                  <p className="text-sm font-semibold">No events for this platform filter.</p>
+              ) : displayCards.length === 0 ? (
+                <div className="text-center py-16 text-on-surface-variant">
+                  <span className="material-symbols-outlined text-5xl mb-3 block">wifi_off</span>
+                  <p className="text-sm font-semibold">No articles available.</p>
+                  <p className="text-xs mt-1 text-on-surface-variant/70">Configure VITE_GNEWS_API_KEY in .env</p>
+                  <button onClick={handleRefresh} className="mt-4 text-xs font-bold text-primary border border-primary/30 px-4 py-2 rounded-xl hover:bg-primary/5">
+                    Retry
+                  </button>
                 </div>
               ) : (
-                <div className="space-y-4 mt-3">
-                  {filteredCards.slice(0, 8).map((card, i) => {
-                    const vs = VERDICT_STYLE[card.verdict] ?? VERDICT_STYLE.UNCERTAIN
-                    const showCybercrime = card.verdict === 'REFUTED'
-                    return (
-                      <div
-                        key={i}
-                        className={`bg-surface-container-lowest p-5 rounded-2xl shadow-sm border transition-all hover:-translate-y-0.5 ${
-                          showCybercrime ? 'border-error/30' : 'border-outline-variant/10'
-                        }`}
-                      >
-                        <div className="flex justify-between items-start mb-3">
-                          <div className="flex items-center gap-2">
-                            <span className="text-[10px] font-black text-outline bg-surface-container rounded-full w-5 h-5 flex items-center justify-center">{i + 1}</span>
-                            <span className="text-[10px] font-bold text-on-surface-variant uppercase tracking-wider">{card.platform} · {card.publisher}</span>
-                          </div>
-                          <span className={`${vs.cls} px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest flex items-center gap-1`}>
-                            <span className="material-symbols-outlined text-[10px]" style={{ fontVariationSettings: "'FILL' 1" }}>{vs.icon}</span>
-                            {card.verdict}
-                          </span>
-                        </div>
-                        <h3 className="text-sm font-bold leading-snug mb-3 font-headline line-clamp-2">{card.headline}</h3>
-                        <div className="flex items-center justify-between pt-3 border-t border-slate-100">
-                          <div className="flex gap-4">
-                            <div>
-                              <p className="text-[10px] text-on-surface-variant uppercase font-semibold">Impressions</p>
-                              <p className="text-sm font-bold text-primary">{card.impressions}</p>
-                            </div>
-                            <div>
-                              <p className="text-[10px] text-on-surface-variant uppercase font-semibold">Viral Score</p>
-                              <p className={`text-sm font-bold ${card.viralScore > 70 ? 'text-error' : 'text-primary'}`}>{card.viralScore}%</p>
-                            </div>
-                          </div>
-                          <div className="flex flex-col items-end gap-1.5">
-                            {showCybercrime && (
-                              <a href="https://cybercrime.gov.in" target="_blank" rel="noopener noreferrer" onClick={e => e.stopPropagation()}
-                                className="flex items-center gap-1 text-[9px] font-bold text-error bg-error/10 border border-error/20 px-2 py-1 rounded-lg hover:bg-error/20 transition-colors">
-                                <span className="material-symbols-outlined text-[10px]" style={{ fontVariationSettings: "'FILL' 1" }}>security</span>
-                                Report Cybercrime
-                              </a>
-                            )}
-                            <button
-                              disabled={isLoading && verifyingIdx === i}
-                              onClick={() => handleVerifyClaim(card, i)}
-                              className="text-[10px] font-bold text-primary border border-primary/30 px-3 py-1.5 rounded-lg hover:bg-primary/5 transition-colors flex items-center gap-1 disabled:opacity-60"
-                            >
-                              {isLoading && verifyingIdx === i
-                                ? <><span className="material-symbols-outlined text-xs animate-spin">sync</span>…</>
-                                : <>Verify <span className="material-symbols-outlined text-xs">arrow_forward</span></>}
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    )
-                  })}
+                <div className="space-y-4">
+                  {displayCards.slice(0, 10).map((card, i) => renderCard(card, i, false))}
                 </div>
               )}
             </div>
@@ -536,4 +629,3 @@ export default function LiveRadar() {
     </SharedLayout>
   )
 }
-
