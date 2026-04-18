@@ -4,7 +4,7 @@
  * Data strategy:
  *  - Load from localStorage cache if < 24h old (zero API calls)
  *  - Fetch from GNews only when cache is stale/empty
- *  - Manual "Update News" button gated by 10-min cooldown
+ *  - Manual "Update News" button gated by 2-min cooldown
  *  - NO auto-refresh interval
  *  - Load More: paginate cached array (10 per page)
  *  - India Map: dynamic hotspots from article location extraction

@@ -15,7 +15,7 @@
  *
  * API:
  *   loadOrFetchHeadlines()    — main entry, cache-first
- *   forceRefresh()            — "Update News" button with 10-min cooldown
+ *   forceRefresh()            — "Update News" button with 2-min cooldown
  *   getCooldownRemaining()    — seconds left on cooldown
  *   getLastFetchedAt()        — ISO string of last fetch time
  *   isNewsAvailable()         — true if function endpoint is reachable
@@ -26,7 +26,7 @@ import type { NewsArticle } from './api'
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 export const DAILY_TTL_MS    = 24 * 60 * 60 * 1000  // 24 hours
-const MANUAL_COOLDOWN_MS     = 10 * 60 * 1000        // 10 minutes
+const MANUAL_COOLDOWN_MS     = 2 * 60 * 1000        // 2 minutes
 
 // The ONE and ONLY endpoint — never call gnews.io from the browser
 const GETNEWS_ENDPOINT = '/.netlify/functions/getNews'
@@ -245,7 +245,7 @@ export async function loadOrFetchHeadlines(): Promise<LoadResult> {
 }
 
 /**
- * Force refresh — respects 10-minute cooldown.
+ * Force refresh — respects 2-minute cooldown.
  * Used by the "Update News" button in LiveRadar.
  */
 export async function forceRefresh(): Promise<{
