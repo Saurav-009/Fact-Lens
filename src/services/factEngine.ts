@@ -595,6 +595,28 @@ function daysSincePublished(publishedAt: string): number {
   catch { return 999 }
 }
 
+// ─── STEP 1: FACT-CHECK RECENCY WEIGHT ────────────────────────────────────────
+// Returns a trust weight (0.1 – 0.9) based on how old the fact-check is.
+// Breaking (<= 3 days) = HIGH trust; old (> 30 days) = mostly ignored.
+export function getFactCheckWeight(factCheckDate: string | undefined): number {
+  if (!factCheckDate) return 0.1
+  const ageDays = (Date.now() - new Date(factCheckDate).getTime()) / (1000 * 60 * 60 * 24)
+  console.log('FACT CHECK AGE:', Math.round(ageDays), 'days')
+  if (ageDays <= 3)  return 0.9   // BREAKING — HIGH TRUST
+  if (ageDays <= 7)  return 0.7   // Recent   — strong
+  if (ageDays <= 30) return 0.4   // Moderate
+  return 0.1                      // Old      — mostly ignore
+}
+
+// Get the best (most recent) review date from a list of claims
+function bestClaimDate(claims: FactCheckClaim[]): string | undefined {
+  const dates = claims
+    .flatMap(c => c.claimReview.map(r => r.reviewDate))
+    .filter(Boolean) as string[]
+  if (!dates.length) return undefined
+  return dates.sort((a, b) => new Date(b).getTime() - new Date(a).getTime())[0]
+}
+
 // ─── CONTRADICTION KEYWORDS ─────────────────────────────────────────────────
 // Articles containing these words in title/description get a confidence penalty
 const CONTRADICTION_KEYWORDS = [
@@ -668,19 +690,16 @@ function scoreNewsEvidence(
 }
 
 
-// ─── STEP 5: DECISION ENGINE (Weighted Multi-Source) ─────────────────────────
+// ─── STEP 5: SMART RECENCY-BASED HYBRID DECISION ENGINE ─────────────────────
 //
-// Priority:
-//  1. Fact Check API ratings          → 60% weight (highest authority)
-//  2. News coverage quality/count     → 30% weight (trusted source count)
-//  3. Sentiment analysis              → 10% weight (supporting signal)
-//
-// FIXED BUGS:
-//  - Confidence NO LONGER stuck at 54% (was caused by rawScore=0.5 always)
-//  - News data NOW used for verdict when no fact-checks found
-//  - UNCERTAIN is now a last resort, not a default
+// NEW PRIORITY MODEL (replaces static fact-check dominance):
+//  - Fact-check trust is TIME-DECAYED: 0.9 (≤3d) → 0.7 (≤7d) → 0.4 (≤30d) → 0.1 (old)
+//  - Fresh news (≤7d) is PRIMARY signal when ≥3 articles available
+//  - Old fact-check alone → hybrid / Gemini
+//  - ≥2 news titles contain contradiction keywords → REFUTED
+//  - Confidence is dynamically scored (never static)
 
-function ratingToStance(rating: string): EvidenceStance {
+export function ratingToStance(rating: string): EvidenceStance {
   const r = rating.toLowerCase()
   if (/false|fake|mislead|incorrect|wrong|hoax|fabricat|refuted|not true|inaccurat|distort|manipulat|pants.on.fire|unfounded|baseless|debunked|no evidence|unverified claim|disputed/i.test(r))
     return 'CONTRADICTING'
@@ -690,162 +709,229 @@ function ratingToStance(rating: string): EvidenceStance {
 }
 
 /**
- * Core verdict decision — now accepts news data + conspiracy flag.
- * Returns both verdict and confidence (0-100) directly.
- * NEVER returns rawScore=0.5 → confidence=54 any more.
+ * STEP 5: SMART EVIDENCE DECISION ENGINE
+ *
+ * Uses recency-based weighting to decide verdict:
+ *  1. Fact-check trust decays with age
+ *  2. Fresh news (≤7d) overrides old fact-checks
+ *  3. Contradiction keywords in ≥2 news articles → REFUTED
+ *  4. Confidence is dynamically scored from evidence
  */
-function decideFromAPIClaims(
-  claims:       FactCheckClaim[],
-  news:         NewsArticle[],
-  claimType:    ClaimType,
-  sentiment:    SentimentScore[],
-  topics:       string[],
+export function decideFromEvidence(
+  claims:         FactCheckClaim[],
+  news:           NewsArticle[],
+  claimType:      ClaimType,
+  sentiment:      SentimentScore[],
+  topics:         string[],
   conspiracyFlag: boolean
-): { verdict: VerdictLabel; confidence: number } {
+): { verdict: VerdictLabel; confidence: number; decisionSource: string } {
 
-  // ── Count fact-check stances ─────────────────────────────────────────────
-  let contra = 0, support = 0, neutral = 0, total = 0
+  // ── Debug Logs ────────────────────────────────────────────────────────────
+  const bestFCDate  = bestClaimDate(claims)
+  const factWeight  = getFactCheckWeight(bestFCDate)
+  const freshArticles = news.filter(a => daysSincePublished(a.publishedAt) <= 7)
+
+  console.log('FACT WEIGHT:', factWeight.toFixed(2))
+  console.log('TOTAL NEWS:', news.length)
+  console.log('FRESH NEWS (≤7d):', freshArticles.length)
+
+  // ── Sentiment signals ─────────────────────────────────────────────────────
+  const negSent = sentiment.find(s => /neg/i.test(s.label))?.score ?? 0
+  const posSent = sentiment.find(s => /pos/i.test(s.label))?.score ?? 0
+
+  // ── News evidence scoring ─────────────────────────────────────────────────
+  const newsScore = scoreNewsEvidence(news, topics)
+  const conspiracyPenalty = conspiracyFlag ? -15 : 0
+
+  // ── STEP 5a: Detect contradiction keywords in recent news ─────────────────
+  // If ≥2 fresh news articles contain debunking language → REFUTED
+  const freshContradictions = freshArticles.filter(a => hasContradictionKeyword(a))
+  if (freshContradictions.length >= 2) {
+    const conf = Math.min(92, 55 + freshContradictions.length * 8 + newsScore.recentCount * 3 + conspiracyPenalty)
+    console.log('FINAL DECISION SOURCE: news-contradiction')
+    return { verdict: 'REFUTED', confidence: Math.max(40, conf), decisionSource: 'news-contradiction' }
+  }
+
+  // ── Count fact-check stances ────────────────────────────────────────────
+  let contra = 0, support = 0, total = 0
   for (const c of claims) {
     for (const r of c.claimReview) {
       total++
       const s = ratingToStance(r.textualRating)
       if (s === 'CONTRADICTING') contra++
       else if (s === 'SUPPORTING') support++
-      else neutral++
+    }
+  }
+  const fr = total > 0 ? contra / total : 0
+  const sr = total > 0 ? support / total : 0
+
+  // ════════════════════════════════════════════════════════════════════════
+  // STEP 5b: ROUTING DECISION
+  // Rule 1: Recent fact-check (weight > 0.7) AND fewer than 2 fresh news → trust fact-check
+  // Rule 2: ≥3 fresh news articles → NEWS is primary (override old fact-check)
+  // Rule 3: Everything else → HYBRID (send to Gemini)
+  // ════════════════════════════════════════════════════════════════════════
+
+  if (factWeight > 0.7 && freshArticles.length < 2 && total > 0) {
+    // ── Rule 1: RECENT fact-check, no fresh news → trust fact-check ───────
+    console.log('FINAL DECISION SOURCE: fact-check (recent, weight=' + factWeight.toFixed(2) + ')')
+    return decidFromFactChecks(claims, total, fr, sr, claimType, newsScore, negSent, posSent, conspiracyPenalty, 'fact-check-recent')
+
+  } else if (freshArticles.length >= 3) {
+    // ── Rule 2: FRESH NEWS is primary signal ──────────────────────────────
+    console.log('FINAL DECISION SOURCE: news (fresh articles=' + freshArticles.length + ')')
+    return decideFromNews(news, freshArticles, newsScore, negSent, posSent, conspiracyPenalty, totalEvidence(claims, news))
+
+  } else {
+    // ── Rule 3: HYBRID — use both, weighted by fact freshness ─────────────
+    console.log('FINAL DECISION SOURCE: hybrid (factWeight=' + factWeight.toFixed(2) + ', freshNews=' + freshArticles.length + ')')
+    return decideHybrid(claims, news, total, fr, sr, claimType, newsScore, negSent, posSent, conspiracyPenalty, factWeight)
+  }
+}
+
+/** Helper to count total evidence pieces */
+function totalEvidence(claims: FactCheckClaim[], news: NewsArticle[]): number {
+  return claims.length + news.length
+}
+
+/** Rule 1: Decide primarily from recent fact-checks */
+function decidFromFactChecks(
+  claims: FactCheckClaim[], total: number, fr: number, sr: number,
+  claimType: ClaimType, newsScore: ReturnType<typeof scoreNewsEvidence>,
+  negSent: number, posSent: number, conspiracyPenalty: number,
+  source: string
+): { verdict: VerdictLabel; confidence: number; decisionSource: string } {
+
+  // MISLEADING: mixed reviews
+  const contra = Math.round(fr * total)
+  const support = Math.round(sr * total)
+  if (contra >= 1 && support >= 1 && total >= 3 && Math.min(fr, sr) >= 0.25) {
+    const conf = Math.min(75, Math.round(40 + total * 4 + newsScore.confidence * 0.3 + conspiracyPenalty))
+    return { verdict: 'MISLEADING', confidence: Math.max(25, conf), decisionSource: source }
+  }
+
+  // Any contradiction in FACTUAL/STATISTICAL/TEMPORAL → REFUTED
+  if (fr > 0 && (claimType === 'FACTUAL' || claimType === 'STATISTICAL' || claimType === 'TEMPORAL')) {
+    const conf = Math.min(97, Math.round(55 + fr * 38 + (total > 3 ? 5 : 0) + newsScore.trustedCount * 3 + conspiracyPenalty))
+    return { verdict: 'REFUTED', confidence: Math.max(30, conf), decisionSource: source }
+  }
+
+  if (fr >= 0.25) {
+    const conf = Math.min(97, Math.round(52 + fr * 40 + newsScore.trustedCount * 4 + (negSent > 0.5 ? 5 : 0) + conspiracyPenalty))
+    return { verdict: 'REFUTED', confidence: Math.max(30, conf), decisionSource: source }
+  }
+  if (sr >= 0.30) {
+    const conf = Math.min(97, Math.round(55 + sr * 36 + newsScore.trustedCount * 5 + (posSent > 0.5 ? 5 : 0) + conspiracyPenalty))
+    return { verdict: 'SUPPORTED', confidence: Math.max(35, conf), decisionSource: source }
+  }
+  if (total >= 3) {
+    if (fr > sr) {
+      const conf = Math.round(42 + fr * 28 + newsScore.confidence * 0.2 + conspiracyPenalty)
+      return { verdict: 'REFUTED', confidence: Math.max(25, Math.min(70, conf)), decisionSource: source }
+    }
+    if (sr > fr) {
+      const conf = Math.round(44 + sr * 28 + newsScore.confidence * 0.2 + conspiracyPenalty)
+      return { verdict: 'SUPPORTED', confidence: Math.max(28, Math.min(72, conf)), decisionSource: source }
     }
   }
 
-  // ── Sentiment signal ─────────────────────────────────────────────────────
-  const negSent = sentiment.find(s => /neg/i.test(s.label))?.score ?? 0
-  const posSent = sentiment.find(s => /pos/i.test(s.label))?.score ?? 0
+  const supplementedConf = Math.round(32 + (fr + sr) * 18 + newsScore.confidence * 0.4 + conspiracyPenalty)
+  return { verdict: 'UNCERTAIN', confidence: Math.max(20, Math.min(58, supplementedConf)), decisionSource: source }
+}
 
-  // ── News evidence ────────────────────────────────────────────────────────
-  const newsScore = scoreNewsEvidence(news, topics)
+/** Rule 2: Fresh news drives verdict (overrides old fact-check) */
+function decideFromNews(
+  all: NewsArticle[], fresh: NewsArticle[], newsScore: ReturnType<typeof scoreNewsEvidence>,
+  negSent: number, posSent: number, conspiracyPenalty: number, _total: number
+): { verdict: VerdictLabel; confidence: number; decisionSource: string } {
 
-  // ── Conspiracy penalty: lower max confidence for flagged conspiracy claims
-  const conspiracyPenalty = conspiracyFlag ? -15 : 0
-
-  // ════════════════════════════════════════════════════════════════════════
-  // CASE 1: Have fact-check data
-  // ════════════════════════════════════════════════════════════════════════
-  if (total > 0) {
-    const fr = contra / total
-    const sr = support / total
-
-    // MISLEADING: significant contradicting AND supporting both present
-    if (contra >= 1 && support >= 1 && total >= 3) {
-      const mixRatio = Math.min(fr, sr)
-      if (mixRatio >= 0.25) {
-        const conf = Math.min(75, Math.round(
-          40 + total * 4 + newsScore.confidence * 0.3 + conspiracyPenalty
-        ))
-        return { verdict: 'MISLEADING', confidence: Math.max(25, conf) }
-      }
-    }
-
-    // FACTUAL/STATISTICAL/TEMPORAL: any single contradiction → REFUTED
-    if (contra > 0 && (claimType === 'FACTUAL' || claimType === 'STATISTICAL' || claimType === 'TEMPORAL')) {
-      const conf = Math.min(97, Math.round(
-        55 + fr * 38 + (total > 3 ? 5 : 0) + newsScore.trustedCount * 3 + conspiracyPenalty
-      ))
-      return { verdict: 'REFUTED', confidence: Math.max(30, conf) }
-    }
-
-    // Strong refutation
-    if (fr >= 0.25) {
-      const conf = Math.min(97, Math.round(
-        52 + fr * 40 + newsScore.trustedCount * 4 +
-        (negSent > 0.5 ? 5 : 0) + conspiracyPenalty
-      ))
-      return { verdict: 'REFUTED', confidence: Math.max(30, conf) }
-    }
-
-    // Strong support
-    if (sr >= 0.30) {
-      const conf = Math.min(97, Math.round(
-        55 + sr * 36 + newsScore.trustedCount * 5 +
-        (posSent > 0.5 ? 5 : 0) + conspiracyPenalty
-      ))
-      return { verdict: 'SUPPORTED', confidence: Math.max(35, conf) }
-    }
-
-    // Enough reviews but mixed — use news as tiebreaker
-    if (total >= 3) {
-      if (fr > sr) {
-        const conf = Math.round(42 + fr * 28 + newsScore.confidence * 0.2 + conspiracyPenalty)
-        return { verdict: 'REFUTED', confidence: Math.max(25, Math.min(70, conf)) }
-      }
-      if (sr > fr) {
-        const conf = Math.round(44 + sr * 28 + newsScore.confidence * 0.2 + conspiracyPenalty)
-        return { verdict: 'SUPPORTED', confidence: Math.max(28, Math.min(72, conf)) }
-      }
-    }
-
-    // Weak single fact-check + news supplement
-    const supplementedConf = Math.round(
-      32 + (fr + sr) * 18 + newsScore.confidence * 0.4 + conspiracyPenalty
-    )
-    return {
-      verdict: 'UNCERTAIN',
-      confidence: Math.max(20, Math.min(58, supplementedConf)),
-    }
-  }
-
-  // ════════════════════════════════════════════════════════════════════════
-  // CASE 2: No fact-checks — derive verdict from news + sentiment alone
-  // ════════════════════════════════════════════════════════════════════════
-
-  // HIGH CONTRADICTION PENALTY: news articles are explicitly debunking the claim
-  // (e.g. articles titled "Fact Check: X has NOT happened" with "fake/hoax" in title)
+  // Strong contradiction signal in news
   if (newsScore.contradictionPenalty >= 30) {
-    const conf = Math.min(92, Math.round(
-      45 + newsScore.contradictionPenalty * 0.7 + newsScore.recentCount * 5 + conspiracyPenalty
-    ))
-    console.log(`[CASE2] contradictionPenalty=${newsScore.contradictionPenalty} → REFUTED conf=${conf}`)
-    return { verdict: 'REFUTED', confidence: Math.max(35, conf) }
+    const conf = Math.min(92, Math.round(50 + newsScore.contradictionPenalty * 0.6 + newsScore.recentCount * 4 + conspiracyPenalty))
+    return { verdict: 'REFUTED', confidence: Math.max(40, conf), decisionSource: 'news-primary' }
   }
 
-  // Multiple trusted/fact-checker sources → lean SUPPORTED
+  // Multiple trusted sources reporting it → SUPPORTED
   if (newsScore.factCheckerCount >= 1 && newsScore.confidence >= 35) {
-    const conf = Math.min(78, Math.round(newsScore.confidence * 0.85 + conspiracyPenalty))
-    return { verdict: 'SUPPORTED', confidence: Math.max(25, conf) }
+    const conf = Math.min(82, Math.round(newsScore.confidence * 0.85 + conspiracyPenalty))
+    return { verdict: 'SUPPORTED', confidence: Math.max(30, conf), decisionSource: 'news-primary' }
   }
-
   if (newsScore.trustedCount >= 2 && newsScore.confidence >= 30) {
-    const conf = Math.min(72, Math.round(newsScore.confidence * 0.80 + conspiracyPenalty))
-    return { verdict: 'SUPPORTED', confidence: Math.max(28, conf) }
+    const conf = Math.min(75, Math.round(newsScore.confidence * 0.80 + conspiracyPenalty))
+    return { verdict: 'SUPPORTED', confidence: Math.max(28, conf), decisionSource: 'news-primary' }
   }
 
-  // Moderate contradiction: articles are skeptical but not conclusive
+  // Partial contradiction
   if (newsScore.contradictionPenalty > 0 && newsScore.confidence < 20) {
-    const conf = Math.min(60, Math.round(35 + newsScore.contradictionPenalty * 0.4 + conspiracyPenalty))
-    return { verdict: 'REFUTED', confidence: Math.max(25, conf) }
+    const conf = Math.min(65, Math.round(38 + newsScore.contradictionPenalty * 0.4 + conspiracyPenalty))
+    return { verdict: 'REFUTED', confidence: Math.max(28, conf), decisionSource: 'news-primary' }
   }
 
-  // Some news coverage but unverified
+  // Some news, unverified
   if (newsScore.confidence >= 15) {
     const sentNudge = posSent > 0.6 ? 5 : negSent > 0.6 ? -5 : 0
-    const conf = Math.min(52, Math.round(newsScore.confidence * 0.65 + sentNudge + conspiracyPenalty))
-    return { verdict: 'UNCERTAIN', confidence: Math.max(18, conf) }
+    const conf = Math.min(55, Math.round(newsScore.confidence * 0.65 + sentNudge + conspiracyPenalty))
+    return { verdict: 'UNCERTAIN', confidence: Math.max(20, conf), decisionSource: 'news-primary' }
   }
 
-  // Pure sentiment signal — weak but usable
-  if (negSent > 0.72) {
-    const conf = Math.round(25 + negSent * 22 + conspiracyPenalty)
-    return { verdict: 'REFUTED', confidence: Math.max(15, Math.min(45, conf)) }
-  }
-  if (posSent > 0.72) {
-    const conf = Math.round(22 + posSent * 20 + conspiracyPenalty)
-    return { verdict: 'SUPPORTED', confidence: Math.max(15, Math.min(42, conf)) }
+  // Sentiment only
+  if (negSent > 0.72) return { verdict: 'REFUTED', confidence: Math.max(18, Math.min(45, Math.round(25 + negSent * 22 + conspiracyPenalty))), decisionSource: 'news-sentiment' }
+  if (posSent > 0.72) return { verdict: 'SUPPORTED', confidence: Math.max(18, Math.min(42, Math.round(22 + posSent * 20 + conspiracyPenalty))), decisionSource: 'news-sentiment' }
+
+  return { verdict: 'UNCERTAIN', confidence: 22, decisionSource: 'news-insufficient' }
+}
+
+/** Rule 3: Hybrid — blends fact-check weight + news evidence */
+function decideHybrid(
+  claims: FactCheckClaim[], news: NewsArticle[],
+  total: number, fr: number, sr: number,
+  claimType: ClaimType, newsScore: ReturnType<typeof scoreNewsEvidence>,
+  negSent: number, posSent: number, conspiracyPenalty: number, factWeight: number
+): { verdict: VerdictLabel; confidence: number; decisionSource: string } {
+
+  // Strong news signal even with few articles
+  if (newsScore.contradictionPenalty >= 30) {
+    const conf = Math.min(85, Math.round(45 + newsScore.contradictionPenalty * 0.55 + newsScore.recentCount * 4 + conspiracyPenalty))
+    return { verdict: 'REFUTED', confidence: Math.max(35, conf), decisionSource: 'hybrid' }
   }
 
-  // Conspiracy flag alone → refute with low confidence
-  if (conspiracyFlag) {
-    return { verdict: 'REFUTED', confidence: 28 }
+  // Weight fact-check confidence by age
+  if (total > 0) {
+    const fcConf = Math.round((fr >= 0.25 ? 55 + fr * 35 : sr >= 0.25 ? 50 + sr * 30 : 30) * factWeight)
+    const newsConf = Math.round(newsScore.confidence * (1 - factWeight))
+    const combined = Math.min(90, fcConf + newsConf + (conspiracyPenalty))
+
+    if (fr >= 0.25 || (fr > 0 && (claimType === 'FACTUAL' || claimType === 'STATISTICAL'))) {
+      return { verdict: 'REFUTED', confidence: Math.max(25, combined), decisionSource: 'hybrid' }
+    }
+    if (sr >= 0.25) {
+      return { verdict: 'SUPPORTED', confidence: Math.max(25, combined), decisionSource: 'hybrid' }
+    }
+    return { verdict: 'UNCERTAIN', confidence: Math.max(20, Math.min(60, combined)), decisionSource: 'hybrid' }
   }
 
-  // Truly no evidence at all → UNCERTAIN with LOW confidence (never 54%)
-  return { verdict: 'UNCERTAIN', confidence: 18 }
+  // No fact-checks — defer to news scoring alone
+  if (newsScore.confidence >= 15) {
+    const sentNudge = posSent > 0.6 ? 5 : negSent > 0.6 ? -5 : 0
+    const conf = Math.min(55, Math.round(newsScore.confidence * 0.65 + sentNudge + conspiracyPenalty))
+    return { verdict: 'UNCERTAIN', confidence: Math.max(18, conf), decisionSource: 'hybrid-news-only' }
+  }
+
+  if (conspiracyFlag) return { verdict: 'REFUTED', confidence: 28, decisionSource: 'hybrid-conspiracy' }
+  return { verdict: 'UNCERTAIN', confidence: 18, decisionSource: 'hybrid-no-data' }
+}
+
+// Backward-compat alias so existing callers still work
+function decideFromAPIClaims(
+  claims:         FactCheckClaim[],
+  news:           NewsArticle[],
+  claimType:      ClaimType,
+  sentiment:      SentimentScore[],
+  topics:         string[],
+  conspiracyFlag: boolean
+): { verdict: VerdictLabel; confidence: number } {
+  const { verdict, confidence } = decideFromEvidence(claims, news, claimType, sentiment, topics, conspiracyFlag)
+  return { verdict, confidence }
 }
 
 

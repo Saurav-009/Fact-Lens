@@ -48,6 +48,7 @@ const TIME_RANGES = [
 ]
 
 const STOP_THRESHOLD = 5   // stop expanding time if we already have ≥ this many articles
+const STRICT_MAX_AGE_DAYS = 30  // only accept articles ≤ 30 days unless no data found
 
 function log(...args) { console.log('[getNews]', ...args) }
 
@@ -198,12 +199,27 @@ async function cascadingSearch(query, maxPerRange = 10, maxTotal = 20) {
     }
   }
 
-  const finalArticles = dedup(sortByDate(accumulatedArticles)).slice(0, maxTotal)
+  // ── STRICT TIME FILTER: only keep articles ≤ 30 days old ───────────────────
+  // Fall back to 6m range articles only if no articles pass the 30-day filter
+  const cutoffMs = now - STRICT_MAX_AGE_DAYS * 24 * 60 * 60 * 1000
+  const strictFiltered = accumulatedArticles.filter(a => new Date(a.publishedAt).getTime() >= cutoffMs)
+  log(`  STRICT FILTER (≤${STRICT_MAX_AGE_DAYS}d): ${accumulatedArticles.length} → ${strictFiltered.length} articles`)
+
+  const articlesToUse = strictFiltered.length > 0 ? strictFiltered : accumulatedArticles
+  if (strictFiltered.length === 0 && accumulatedArticles.length > 0) {
+    log(`  ⚠ No articles within ${STRICT_MAX_AGE_DAYS} days — using 6m fallback (${accumulatedArticles.length} articles)`)
+  }
+
+  const finalArticles = dedup(sortByDate(articlesToUse)).slice(0, maxTotal)
+
+  // Compute fresh article count (≤7 days) for the decision engine
+  const freshCutoffMs = now - 7 * 24 * 60 * 60 * 1000
+  const freshCount = finalArticles.filter(a => new Date(a.publishedAt).getTime() >= freshCutoffMs).length
 
   log(`TIME RANGE USED: ${timeRangeUsed}`)
-  log(`ARTICLES FOUND: ${finalArticles.length}`)
+  log(`ARTICLES FOUND: ${finalArticles.length} (fresh ≤7d: ${freshCount})`)
 
-  return { articles: finalArticles, timeRangeUsed }
+  return { articles: finalArticles, timeRangeUsed, freshCount }
 }
 
 // ─── Broad headline fetch for Live Radar (no time-range cascade) ──────────────
@@ -255,19 +271,20 @@ exports.handler = async (event) => {
         body: JSON.stringify({
           articles:      cached.articles,
           timeRangeUsed: cached.timeRangeUsed,
+          freshCount:    cached.freshCount ?? 0,
           cached:        true,
         }),
       }
     }
 
     try {
-      const { articles, timeRangeUsed } = await cascadingSearch(query)
-      queryCache.set(cacheKey, { articles, timeRangeUsed, ts: now })
+      const { articles, timeRangeUsed, freshCount } = await cascadingSearch(query)
+      queryCache.set(cacheKey, { articles, timeRangeUsed, freshCount, ts: now })
 
       return {
         statusCode: 200,
         headers: CORS_HEADERS,
-        body: JSON.stringify({ articles, timeRangeUsed, cached: false }),
+        body: JSON.stringify({ articles, timeRangeUsed, freshCount, cached: false }),
       }
     } catch (e) {
       log('Search error:', e.message)
@@ -278,6 +295,7 @@ exports.handler = async (event) => {
         body: JSON.stringify({
           articles:      stale ? stale.articles : [],
           timeRangeUsed: stale ? stale.timeRangeUsed : '?',
+          freshCount:    stale ? (stale.freshCount ?? 0) : 0,
           error:         e.message,
         }),
       }

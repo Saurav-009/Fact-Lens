@@ -1,12 +1,13 @@
 /**
  * ── Gemini Engine ─────────────────────────────────────────────────────────────
- * Acts as the FINAL reasoning layer — only called AFTER all other APIs complete.
+ * MANDATORY final reasoning layer — always called after all other APIs complete.
  * Uses Gemini 2.0 Flash to synthesize evidence into a structured verdict.
  *
- * SAFETY RULES (enforced via prompt):
- *  - Must base verdict ONLY on provided evidence, not internal knowledge
- *  - If < 2 pieces of evidence → returns UNCERTAIN with low confidence
- *  - Never confidently refutes/supports without API evidence
+ * CRITICAL RULES:
+ *  - Receives structured JSON input with recency metadata on every item
+ *  - Instructed to weight MOST RECENT + MOST CONSISTENT evidence
+ *  - Returns null only if: no API key, API fails, or response can't be parsed
+ *  - Caller MUST still use factEngine as fallback when null is returned
  */
 
 import type { FactCheckClaim, NewsArticle, SentimentScore, VerdictLabel } from './api'
@@ -24,41 +25,113 @@ export interface GeminiVerdict {
   source: 'gemini'
 }
 
-// ── Format fact-check evidence for the prompt ─────────────────────────────────
-function formatFactChecks(claims: FactCheckClaim[]): string {
-  if (!claims.length) return 'None available.'
-  return claims
-    .slice(0, 6)
-    .flatMap(c =>
-      c.claimReview.slice(0, 2).map(r =>
-        `• "${c.text.slice(0, 100)}" — Rated "${r.textualRating}" by ${r.publisher.name}`
-      )
-    )
-    .join('\n')
+// ── Age helpers ───────────────────────────────────────────────────────────────
+function ageDays(dateStr: string | undefined): number {
+  if (!dateStr) return 999
+  return (Date.now() - new Date(dateStr).getTime()) / 86_400_000
 }
 
-// ── Format news evidence for the prompt ──────────────────────────────────────
-function formatNews(articles: NewsArticle[]): string {
-  if (!articles.length) return 'None available.'
-  return articles
-    .slice(0, 5)
-    .map(a => `• ${a.source.name}: "${a.title.slice(0, 100)}" [${a.publishedAt?.slice(0, 10) ?? 'n/a'}]`)
-    .join('\n')
+function ageLabel(days: number): string {
+  if (days <= 1)  return 'TODAY'
+  if (days <= 3)  return 'BREAKING (≤3d)'
+  if (days <= 7)  return 'RECENT (≤7d)'
+  if (days <= 30) return 'MODERATE (≤30d)'
+  return `OLD (${Math.round(days)}d ago)`
 }
 
-// ── Format sentiment for the prompt ──────────────────────────────────────────
-function formatSentiment(sentiment: SentimentScore[]): string {
-  if (!sentiment.length) return 'Not available.'
-  const top = sentiment.sort((a, b) => b.score - a.score)[0]
-  return `${top.label} (${Math.round(top.score * 100)}% confidence)`
+// ── Build structured JSON input for Gemini ──────────────────────────────────
+function buildStructuredInput(
+  claim: string,
+  claims: FactCheckClaim[],
+  news: NewsArticle[]
+): string {
+  // Build recent_news array with recency metadata
+  const recentNews = news.slice(0, 8).map(a => ({
+    source:      a.source.name,
+    title:       a.title.slice(0, 120),
+    date:        a.publishedAt?.slice(0, 10) ?? 'unknown',
+    age_label:   ageLabel(ageDays(a.publishedAt)),
+    description: (a.description ?? '').slice(0, 200),
+  }))
+
+  // Build fact_checks array with recency metadata
+  const factChecks = claims.slice(0, 6).flatMap(c =>
+    c.claimReview.slice(0, 2).map(r => ({
+      claim:     c.text.slice(0, 120),
+      rating:    r.textualRating,
+      publisher: r.publisher.name,
+      date:      r.reviewDate?.slice(0, 10) ?? 'unknown',
+      age_label: ageLabel(ageDays(r.reviewDate)),
+    }))
+  )
+
+  return JSON.stringify({ claim, recent_news: recentNews, fact_checks: factChecks }, null, 2)
+}
+
+// ── Build the mandatory Gemini prompt ─────────────────────────────────────────
+function buildPrompt(
+  claim: string,
+  claims: FactCheckClaim[],
+  news: NewsArticle[],
+  virality: ViralityResult,
+  sentiment: SentimentScore[]
+): string {
+  const hasEvidence = claims.length > 0 || news.length > 0
+  const sentText = sentiment.length
+    ? `${sentiment.sort((a, b) => b.score - a.score)[0].label} (${Math.round(sentiment[0].score * 100)}%)`
+    : 'Not available'
+
+  const structuredInput = buildStructuredInput(claim, claims, news)
+
+  return `You are FactLens — a professional AI fact-checker specializing in Indian and global misinformation detection.
+
+INPUT (structured JSON):
+${structuredInput}
+
+ADDITIONAL SIGNALS:
+- Virality score: ${virality.score}/100 (${virality.label})
+- Sentiment: ${sentText}
+- Total evidence: ${claims.length} fact-check(s) + ${news.length} news article(s)
+
+INSTRUCTION:
+Give your verdict based on the MOST RECENT and MOST CONSISTENT evidence.
+Give HIGHER PRIORITY to:
+  1. News articles labeled BREAKING or RECENT (≤7 days)
+  2. Fact-checks labeled BREAKING or RECENT (≤7 days)
+  3. Multiple sources agreeing on the same conclusion
+Give LOWER PRIORITY to:
+  - OLD fact-checks (>30 days) when fresh news contradicts them
+  - Single-source claims with no corroboration
+
+RULES (strictly follow):
+1. Base verdict ONLY on the evidence above — NOT your pre-trained knowledge
+2. REFUTED if: fact-checks or ≥2 fresh news articles clearly debunk the claim
+3. SUPPORTED if: multiple credible sources confirm the claim
+4. MISLEADING if: claim is partially true but framed deceptively
+5. UNCERTAIN if: evidence is insufficient, absent, or completely contradictory
+6. Do NOT return UNCERTAIN if there is clear recent evidence
+7. risk_flag = true if claim is about health, elections, violence, or deepfakes
+8. Confidence scoring (0–100):
+   - Clear recent proof (BREAKING/RECENT): 75–95
+   - Moderate/older evidence: 50–74
+   - Weak or absent evidence: 20–49
+9. In explanation, cite publisher names AND the age_label of the evidence used
+
+Respond with ONLY valid JSON — no markdown, no text outside the JSON:
+{
+  "verdict": "SUPPORTED" | "REFUTED" | "MISLEADING" | "UNCERTAIN",
+  "confidence": <integer 0-100>,
+  "explanation": "<2-3 sentences citing specific evidence with publisher names and age labels>",
+  "key_fact": "<The single most important corrected or confirmed fact>",
+  "risk_flag": <true | false>
+}`
 }
 
 // ── Parse Gemini JSON response safely ────────────────────────────────────────
 function parseGeminiResponse(text: string): GeminiVerdict | null {
   try {
-    // Strip markdown code fences if present
     const cleaned = text.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim()
-    const parsed = JSON.parse(cleaned) as Record<string, unknown>
+    const parsed  = JSON.parse(cleaned) as Record<string, unknown>
 
     const verdict = (parsed.verdict as string)?.toUpperCase()
     const validVerdicts: VerdictLabel[] = ['SUPPORTED', 'REFUTED', 'MISLEADING', 'UNCERTAIN']
@@ -67,110 +140,61 @@ function parseGeminiResponse(text: string): GeminiVerdict | null {
       verdict: validVerdicts.includes(verdict as VerdictLabel)
         ? (verdict as VerdictLabel)
         : 'UNCERTAIN',
-      confidence: Math.min(100, Math.max(0, Number(parsed.confidence) || 50)),
-      explanation: String(parsed.explanation || 'Analysis completed.').slice(0, 500),
-      key_fact: String(parsed.key_fact || 'No key fact identified.').slice(0, 300),
-      risk_flag: Boolean(parsed.risk_flag),
-      source: 'gemini',
+      confidence:  Math.min(100, Math.max(0, Number(parsed.confidence) || 50)),
+      explanation: String(parsed.explanation || 'Analysis completed.').slice(0, 600),
+      key_fact:    String(parsed.key_fact    || 'No key fact identified.').slice(0, 400),
+      risk_flag:   Boolean(parsed.risk_flag),
+      source:      'gemini',
     }
   } catch {
     return null
   }
 }
 
-// ── Build the prompt ──────────────────────────────────────────────────────────
-function buildPrompt(
-  claim: string,
-  claims: FactCheckClaim[],
-  news: NewsArticle[],
-  virality: ViralityResult,
-  sentiment: SentimentScore[]
-): string {
-  const fcText   = formatFactChecks(claims)
-  const newsText = formatNews(news)
-  const sentText = formatSentiment(sentiment)
-  const hasEvidence = claims.length > 0 || news.length > 0
-
-  return `You are a professional fact-checking AI for the FactLens platform, specializing in Indian misinformation detection.
-
-CLAIM TO VERIFY:
-"${claim}"
-
-EVIDENCE COLLECTED:
-━━━━━━━━━━━
-Fact-check results (${claims.length} results from Google Fact Check API):
-${fcText}
-
-News coverage (${news.length} articles from NewsAPI, prioritized by recency):
-${newsText}
-
-Virality signal: ${virality.score}/100 — ${virality.label}
-Sentiment: ${sentText}
-Evidence available: ${hasEvidence ? 'YES' : 'NO — insufficient data'}
-━━━━━━━━━━━
-
-RULES (strictly follow):
-1. Base your verdict ONLY on the evidence above — NOT your internal knowledge
-2. If fact-check results CLEARLY refute → verdict: "REFUTED"
-3. If fact-check results CLEARLY support → verdict: "SUPPORTED"
-4. If the claim is misleading/cherry-picked but not fully false → verdict: "MISLEADING"
-5. If evidence is insufficient (${!hasEvidence ? 'NO data available' : 'mixed signals'}) → verdict: "UNCERTAIN"
-6. Do NOT return UNCERTAIN if there is clear fact-check evidence
-7. risk_flag = true if the claim is dangerous (health, election, violence, deepfake)
-8. Confidence must reflect evidence strength (0-100):
-   - Clear refutation/support: 75-95
-   - Partial evidence: 50-74
-   - No evidence: 25-49
-9. Prioritize RECENT news evidence over older articles
-
-Respond with ONLY valid JSON (no markdown, no explanation outside JSON):
-{
-  "verdict": "SUPPORTED" | "REFUTED" | "MISLEADING" | "UNCERTAIN",
-  "confidence": <integer 0-100>,
-  "explanation": "<2-3 sentences citing specific evidence, mention publisher names and dates>",
-  "key_fact": "<The single most important corrected or confirmed fact>",
-  "risk_flag": <true | false>
-}`
-}
-
 // ── Main export ───────────────────────────────────────────────────────────────
 /**
- * Run Gemini as the final reasoning layer.
- * Returns null if: no API key, API fails, or response can't be parsed.
- * The caller must gracefully fall back to factEngine result on null.
- * @param signal Optional AbortSignal to cancel the request
+ * MANDATORY final reasoning layer — runs after factEngine + news fetch complete.
+ *
+ * Returns null ONLY if:
+ *  - VITE_GEMINI_API_KEY is not set
+ *  - Network / API error occurs
+ *  - Response JSON cannot be parsed
+ *
+ * Caller MUST fall back to factEngine verdict when null is returned.
+ *
+ * @param signal  Optional AbortSignal to cancel the request
  */
 export async function geminiReason(
-  claim: string,
-  claims: FactCheckClaim[],
-  news: NewsArticle[],
-  virality: ViralityResult,
+  claim:     string,
+  claims:    FactCheckClaim[],
+  news:      NewsArticle[],
+  virality:  ViralityResult,
   sentiment: SentimentScore[],
-  signal?: AbortSignal
+  signal?:   AbortSignal
 ): Promise<GeminiVerdict | null> {
+
   if (!GEMINI_KEY) {
-    console.warn('[Gemini] VITE_GEMINI_API_KEY not set — skipping Gemini reasoning')
+    console.warn('[Gemini] ⚠ VITE_GEMINI_API_KEY not set — Gemini layer SKIPPED. Falling back to factEngine.')
     return null
   }
 
   const prompt = buildPrompt(claim, claims, news, virality, sentiment)
 
   const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), 10000) // 10s timeout (was 15s)
-  // Link to parent abort signal
-  signal?.addEventListener('abort', () => controller.abort())
+  const timeout    = setTimeout(() => controller.abort(), 12_000)  // 12s timeout
+  signal?.addEventListener('abort', () => controller.abort(), { once: true })
 
   try {
     const res = await fetch(`${GEMINI_URL}?key=${GEMINI_KEY}`, {
-      method: 'POST',
+      method:  'POST',
       headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
+      signal:  controller.signal,
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }] }],
         generationConfig: {
-          temperature: 0.1,        // deterministic
-          topP: 0.8,
-          maxOutputTokens: 512,
+          temperature:     0.1,   // deterministic — critical for fact-checking
+          topP:            0.8,
+          maxOutputTokens: 768,   // slightly higher for richer explanations
         },
       }),
     })
@@ -189,25 +213,25 @@ export async function geminiReason(
 
     const text = data.candidates?.[0]?.content?.parts?.[0]?.text
     if (!text) {
-      console.warn('[Gemini] Empty response')
+      console.warn('[Gemini] Empty response from API')
       return null
     }
 
     const parsed = parseGeminiResponse(text)
     if (!parsed) {
-      console.warn('[Gemini] Could not parse JSON from:', text)
+      console.warn('[Gemini] Could not parse JSON from response:', text.slice(0, 200))
       return null
     }
 
-    console.info(`[Gemini] Verdict: ${parsed.verdict} (${parsed.confidence}% confidence)`)
+    console.info(`[Gemini] ✅ Verdict: ${parsed.verdict} (${parsed.confidence}% confidence) | risk=${parsed.risk_flag}`)
     return parsed
 
   } catch (err) {
     clearTimeout(timeout)
     if ((err as Error).name === 'AbortError') {
-      console.warn('[Gemini] Timed out or aborted')
+      console.warn('[Gemini] ⏱ Timed out or aborted after 12s')
     } else {
-      console.warn('[Gemini] Network error:', err)
+      console.warn('[Gemini] Network error:', (err as Error).message)
     }
     return null
   }

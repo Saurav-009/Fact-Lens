@@ -226,8 +226,10 @@ function safeFetchJson<T>(url: string, timeoutMs: number, signal?: AbortSignal):
 // NEVER call https://gnews.io/* or https://newsapi.org/* from the browser.
 
 // Module-level: readable after fetchNewsData() resolves
-let _lastNewsTimeRange = 'unknown'
-export function getLastNewsTimeRange(): string { return _lastNewsTimeRange }
+let _lastNewsTimeRange  = 'unknown'
+let _lastNewsFreshCount = 0
+export function getLastNewsTimeRange():   string { return _lastNewsTimeRange }
+export function getLastNewsFreshCount():  number { return _lastNewsFreshCount }
 
 /**
  * Fetch news via Netlify function for claim verification.
@@ -241,6 +243,7 @@ async function fetchNewsViaNetlify(
   interface GetNewsResponse {
     articles?:      NewsArticle[]
     timeRangeUsed?: string
+    freshCount?:    number
     cached?:        boolean
     error?:         string
   }
@@ -255,12 +258,14 @@ async function fetchNewsViaNetlify(
 
     const articles      = data.articles ?? []
     const timeRangeUsed = data.timeRangeUsed ?? 'unknown'
+    const freshCount    = data.freshCount    ?? 0
 
-    // Store for caller to read via getLastNewsTimeRange()
-    _lastNewsTimeRange = timeRangeUsed
+    // Store for caller to read
+    _lastNewsTimeRange  = timeRangeUsed
+    _lastNewsFreshCount = freshCount
 
     console.log(`TIME RANGE USED: ${timeRangeUsed}`)
-    console.log(`ARTICLES FOUND: ${articles.length} (cached: ${data.cached ?? false})`)
+    console.log(`ARTICLES FOUND: ${articles.length} (fresh ≤7d: ${freshCount}, cached: ${data.cached ?? false})`)
 
     return articles
 
@@ -353,9 +358,16 @@ export async function fetchNewsData(
   const netlifyArticles = await fetchNewsViaNetlify(query, signal)
   console.log(`GNEWS+NEWSAPI articles: ${netlifyArticles.length}  timeRange: ${_lastNewsTimeRange}`)
 
-  // Prefer articles from last 48h
-  const recent48 = netlifyArticles.filter(a => !olderThanHours(a.publishedAt, 48))
-  let merged = (recent48.length >= 2 ? recent48 : netlifyArticles).slice(0, 10)
+  // ── STRICT CLIENT-SIDE 30-DAY FILTER ────────────────────────────────────────
+  // Only accept articles ≤ 30 days unless NO articles pass (then use all)
+  const thirtyDaysCutoff = Date.now() - 30 * 86_400_000
+  const within30 = netlifyArticles.filter(a => new Date(a.publishedAt).getTime() >= thirtyDaysCutoff)
+  const baseArticles = within30.length > 0 ? within30 : netlifyArticles
+  console.log(`CLIENT FILTER (≤30d): ${netlifyArticles.length} → ${baseArticles.length} articles`)
+
+  // Prefer articles from last 48h for top of list
+  const recent48 = baseArticles.filter(a => !olderThanHours(a.publishedAt, 48))
+  let merged = (recent48.length >= 2 ? recent48 : baseArticles).slice(0, 10)
 
   // Step 2: RSS fallback if still < 3 results
   if (merged.length < 3) {
