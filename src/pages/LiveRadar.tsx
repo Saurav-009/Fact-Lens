@@ -128,7 +128,7 @@ const VERDICT_STYLE = {
   MISLEADING:{ cls: 'bg-amber-500 text-white',                        icon: 'warning' },
 } as const
 
-const PLATFORM_FILTERS = ['All Sources', 'GNews', 'NDTV', 'The Hindu', 'Reuters', 'PIB']
+// PLATFORM_FILTERS is now data-driven — computed from actual articles (see dynamicSources below)
 
 // ─── Component ────────────────────────────────────────────────────────────────
 
@@ -259,6 +259,23 @@ export default function LiveRadar() {
       : allArticles.filter(a => a.source.name.toLowerCase().includes(sourceFilter.toLowerCase())),
     [allArticles, sourceFilter]
   )
+
+  // Dynamic source filter list — only shows sources that actually exist in current data
+  const dynamicSources = useMemo(() => {
+    if (allArticles.length === 0) return ['All Sources']
+    const names = [...new Set(allArticles.map(a => a.source.name))].slice(0, 8)
+    return ['All Sources', ...names]
+  }, [allArticles])
+
+  // Debug logs (visible in browser console)
+  useEffect(() => {
+    if (allArticles.length > 0) {
+      console.log('[LiveRadar] Articles loaded:', allArticles.length)
+      console.log('[LiveRadar] Sources detected:', [...new Set(allArticles.map(a => a.source.name))])
+      console.log('[LiveRadar] Device:', navigator.userAgent.slice(0, 80))
+      console.log('[LiveRadar] Data source:', dataSource)
+    }
+  }, [allArticles, dataSource])
 
   const visibleArticles = filteredArticles.slice(0, visibleCount)
   const hasMore         = visibleCount < filteredArticles.length
@@ -466,7 +483,7 @@ export default function LiveRadar() {
           : 'Update News'}
       </button>
       {cooldownSecs > 0 && (
-        <span className="text-[9px] text-on-surface-variant">10-min cooldown prevents API waste</span>
+        <span className="text-[9px] text-on-surface-variant">2-min cooldown active</span>
       )}
     </div>
   )
@@ -558,15 +575,27 @@ export default function LiveRadar() {
           <StaleCacheWarning />
           <RefreshBanner />
 
-          {/* Source filter chips */}
+          {/* Source filter chips — dynamically generated from actual article sources */}
           <div className="px-4 py-3 flex gap-2 overflow-x-auto no-scrollbar border-b border-slate-100">
-            {PLATFORM_FILTERS.map(p => (
-              <button key={p} onClick={() => { setSourceFilter(p); setVisibleCount(PAGE_SIZE) }}
-                className={`px-3 py-1.5 text-[11px] font-bold rounded-full whitespace-nowrap transition-all flex-shrink-0 ${
-                  sourceFilter === p ? 'bg-primary text-white shadow-sm' : 'bg-surface-container-high text-on-surface-variant'
-                }`}
-              >{p}</button>
-            ))}
+            {dynamicSources.map(p => {
+              const count = p === 'All Sources'
+                ? allArticles.length
+                : allArticles.filter(a => a.source.name.toLowerCase().includes(p.toLowerCase())).length
+              return (
+                <button key={p} onClick={() => { setSourceFilter(p); setVisibleCount(PAGE_SIZE) }}
+                  className={`px-3 py-1.5 text-[11px] font-bold rounded-full whitespace-nowrap transition-all flex-shrink-0 flex items-center gap-1 ${
+                    sourceFilter === p ? 'bg-primary text-white shadow-sm' : 'bg-surface-container-high text-on-surface-variant'
+                  }`}
+                >
+                  {p}
+                  {count > 0 && (
+                    <span className={`text-[9px] font-black rounded-full px-1 ${
+                      sourceFilter === p ? 'bg-white/20' : 'bg-outline/10'
+                    }`}>{count}</span>
+                  )}
+                </button>
+              )
+            })}
           </div>
 
           {/* Feed */}
@@ -639,15 +668,27 @@ export default function LiveRadar() {
             </div>
 
             <div className="flex items-center gap-3">
-              {/* Source filter */}
+              {/* Source filter — dynamically generated from actual article sources */}
               <div className="flex bg-surface-container-highest rounded-xl p-1 gap-0.5 overflow-x-auto max-w-md">
-                {PLATFORM_FILTERS.map(p => (
-                  <button key={p} onClick={() => { setSourceFilter(p); setVisibleCount(PAGE_SIZE) }}
-                    className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all whitespace-nowrap ${
-                      sourceFilter === p ? 'bg-white shadow-sm text-primary' : 'text-on-surface-variant hover:bg-white/50'
-                    }`}
-                  >{p}</button>
-                ))}
+                {dynamicSources.map(p => {
+                  const count = p === 'All Sources'
+                    ? allArticles.length
+                    : allArticles.filter(a => a.source.name.toLowerCase().includes(p.toLowerCase())).length
+                  return (
+                    <button key={p} onClick={() => { setSourceFilter(p); setVisibleCount(PAGE_SIZE) }}
+                      className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all whitespace-nowrap flex items-center gap-1 ${
+                        sourceFilter === p ? 'bg-white shadow-sm text-primary' : 'text-on-surface-variant hover:bg-white/50'
+                      }`}
+                    >
+                      {p}
+                      {count > 0 && (
+                        <span className={`text-[9px] font-black rounded-full px-1 ${
+                          sourceFilter === p ? 'bg-primary/10' : 'bg-outline/10'
+                        }`}>{count}</span>
+                      )}
+                    </button>
+                  )
+                })}
               </div>
               <UpdateButton />
             </div>

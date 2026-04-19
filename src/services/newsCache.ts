@@ -40,6 +40,14 @@ const LS_REFRESH_TS_KEY = 'FACTLENS_LAST_REFRESH_TS'
 let _isFetching       = false
 let _inFlightPromise: Promise<NewsArticle[]> | null = null
 
+/** Reset fetch guards — MUST be called before a forced refresh so the in-flight
+ *  lock doesn't block the new request. */
+export function resetFetchLocks(): void {
+  _isFetching      = false
+  _inFlightPromise = null
+  console.info('[newsCache] Fetch locks reset — fresh fetch allowed')
+}
+
 // ─── Response shape from the Netlify function ─────────────────────────────────
 interface GetNewsResponse {
   articles: NewsArticle[]
@@ -247,6 +255,9 @@ export async function loadOrFetchHeadlines(): Promise<LoadResult> {
 /**
  * Force refresh — respects 2-minute cooldown.
  * Used by the "Update News" button in LiveRadar.
+ *
+ * IMPORTANT: Resets module-level fetch locks first so the network call
+ * is NEVER blocked by a previous isFetching guard.
  */
 export async function forceRefresh(): Promise<{
   ok:       boolean
@@ -257,6 +268,7 @@ export async function forceRefresh(): Promise<{
   if (cooldown > 0) {
     const m = Math.floor(cooldown / 60)
     const s = cooldown % 60
+    console.info(`[newsCache] forceRefresh blocked — cooldown ${m}m ${s}s remaining`)
     return {
       ok:       false,
       message:  `Please wait ${m > 0 ? `${m}m ` : ''}${s}s before refreshing.`,
@@ -266,10 +278,20 @@ export async function forceRefresh(): Promise<{
 
   setRefreshTimestamp()
 
-  // Invalidate client cache so loadOrFetchHeadlines fetches fresh data
+  // 🔑 KEY FIX: Reset module-level fetch locks so loadOrFetchHeadlines
+  // doesn't get blocked by a stale _isFetching = true from a previous call
+  resetFetchLocks()
+
+  // Bust the client-side timestamp so isCacheFresh() returns false
   try { localStorage.removeItem(LS_TS_KEY) } catch { /* ignore */ }
 
+  console.info('[newsCache] forceRefresh — fetching NEW data from API…')
+  console.info('[newsCache] Device:', navigator.userAgent.slice(0, 80))
+
   const result = await loadOrFetchHeadlines()
+
+  console.info(`[newsCache] forceRefresh result — source=${result.source}, articles=${result.articles.length}`)
+
   return {
     ok:       result.source === 'api',
     message:  result.source === 'api'
