@@ -48,6 +48,59 @@ export function resetFetchLocks(): void {
   console.info('[newsCache] Fetch locks reset — fresh fetch allowed')
 }
 
+// ─── News-index for local pagination (Update News button) ────────────────────
+// Stores the current page position so repeated button presses show new articles.
+let _newsIndex = 0
+let _totalStored = 0
+export const NEWS_PAGE_SIZE = 10
+
+/** Returns the next page of articles from cache, cycling through all stored articles */
+export function getNextBatch(allArticles: import('./api').NewsArticle[]): {
+  batch: import('./api').NewsArticle[]
+  index: number
+  total: number
+  wrapped: boolean
+} {
+  _totalStored = allArticles.length
+  const batch   = allArticles.slice(_newsIndex, _newsIndex + NEWS_PAGE_SIZE)
+  const wrapped = batch.length === 0  // reached end
+  if (wrapped || _newsIndex + NEWS_PAGE_SIZE >= _totalStored) {
+    _newsIndex = 0  // reset to top
+  } else {
+    _newsIndex += NEWS_PAGE_SIZE
+  }
+  return { batch: wrapped ? allArticles.slice(0, NEWS_PAGE_SIZE) : batch, index: _newsIndex, total: _totalStored, wrapped }
+}
+
+/** Reset the news index (call after a fresh fetch) */
+export function resetNewsIndex(): void {
+  _newsIndex = 0
+}
+
+// ─── Data quality helpers ─────────────────────────────────────────────────────
+
+/** Remove articles with duplicate titles (keeps first occurrence) */
+function deduplicateArticles(articles: import('./api').NewsArticle[]): import('./api').NewsArticle[] {
+  const seen = new Set<string>()
+  return articles.filter(a => {
+    const key = a.title.slice(0, 80).toLowerCase().replace(/\s+/g, ' ').trim()
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+/** Filter to articles published within last 30 days, sorted newest first */
+function filterRecentArticles(articles: import('./api').NewsArticle[]): import('./api').NewsArticle[] {
+  const now      = Date.now()
+  const MS_30D   = 30 * 24 * 60 * 60 * 1000
+  const filtered = articles.filter(a => {
+    try { return now - new Date(a.publishedAt).getTime() <= MS_30D } catch { return true }
+  })
+  filtered.sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime())
+  return filtered.length > 0 ? filtered : articles  // fallback to all if none pass
+}
+
 // ─── Response shape from the Netlify function ─────────────────────────────────
 interface GetNewsResponse {
   articles: NewsArticle[]
@@ -73,9 +126,12 @@ function readCache(): { articles: NewsArticle[]; ts: number } | null {
 
 function writeCache(articles: NewsArticle[]): void {
   try {
-    localStorage.setItem(LS_DATA_KEY, JSON.stringify(articles))
+    // Deduplicate + filter to last 30 days before saving
+    const clean = filterRecentArticles(deduplicateArticles(articles))
+    localStorage.setItem(LS_DATA_KEY, JSON.stringify(clean))
     localStorage.setItem(LS_TS_KEY, String(Date.now()))
-    console.info(`[newsCache] Saved ${articles.length} articles to localStorage`)
+    resetNewsIndex()  // reset pagination after fresh data
+    console.info(`[newsCache] Saved ${clean.length} articles (${articles.length} raw → ${clean.length} clean)`)
   } catch (e) {
     console.warn('[newsCache] localStorage write failed (quota?):', e)
   }

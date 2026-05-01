@@ -817,15 +817,20 @@ export function decideFromEvidence(
   console.log('CLAIM INTENT:', intent)
 
   if (intent === 'general' && claim.length > 0) {
-    // "Asha Bhosle passed away" — is this something that HAS happened?
-    // Check if claim involves a death/event assertion
-    const isDeathClaim   = /passed away|dies|died|death|demise|no more|rip|dead/i.test(claim)
-    const isEventClaim   = /happened|occurred|launched|released|arrested|elected|won|lost|banned|cancelled/i.test(claim)
+    // Apply event-not-found logic only to clear EVENT claims (deaths, launches).
+    // Do NOT apply to ongoing factual state claims ("Modi is PM", "Delhi is capital").
+    // State claims are handled by Gemini's is_common_fact detection.
+    const isDeathClaim = /passed away|dies|died|death|demise|no more|rip|dead/i.test(claim)
+    const isEventClaim = /happened|occurred|launched|released|arrested|elected|won|lost|banned|cancelled|inaugurated/i.test(claim)
+    // Detect ongoing-state phrasing — must NOT be REFUTed from absent news
+    const isStateClaim = /\b(?:is|are|has been|have been|serves as|leads|heads|governs|located|situated|remains|since \d{4})\b/i.test(claim)
 
-    if (isDeathClaim) {
+    if (isStateClaim && !isDeathClaim && !isEventClaim) {
+      // Stable factual state: fall through to hybrid routing — Gemini handles final verdict
+      console.log('CLAIM INTENT: general-state (is_common_fact candidate) — skipping event-refute logic')
+    } else if (isDeathClaim) {
       const deathNewsExists = news.some(a => hasDeathKeyword(a))
       if (!deathNewsExists && freshArticles.length >= 3) {
-        // Multiple fresh news exist but none mention death → claim is false
         console.log('FINAL DECISION SOURCE: general-death-not-found')
         return {
           verdict:        'REFUTED',
@@ -834,20 +839,15 @@ export function decideFromEvidence(
         }
       }
       if (deathNewsExists) {
-        // Death news found without a year being required → SUPPORTED
         const conf = Math.min(85, 50 + newsScore.recentCount * 5 + newsScore.trustedCount * 5 + conspiracyPenalty)
         console.log('FINAL DECISION SOURCE: general-death-confirmed')
         return { verdict: 'SUPPORTED', confidence: Math.max(35, conf), decisionSource: 'general-death-confirmed' }
       }
-    }
-
-    if (isEventClaim && freshArticles.length >= 3) {
-      // General event claim + enough fresh news → decide from news
+    } else if (isEventClaim && freshArticles.length >= 3) {
       console.log('FINAL DECISION SOURCE: general-event-news-primary')
       return decideFromNews(news, freshArticles, newsScore, negSent, posSent, conspiracyPenalty, totalEvidence(claims, news))
     }
   }
-
   if (intent === 'time-specific' && claim.length > 0) {
     // "Asha Bhosle passed away in 2026" — check if the specific year is corroborated
     const claimedYear = extractClaimedYear(claim)
@@ -886,6 +886,9 @@ export function decideFromEvidence(
   }
 
   // ── Count fact-check stances ────────────────────────────────────────────
+  // ── Debug logs ──
+  console.log(`[factEngine] news_count=${news.length} fresh_news=${freshArticles.length} claim_intent=${intent}`)
+
   let contra = 0, support = 0, total = 0
   for (const c of claims) {
     for (const r of c.claimReview) {
@@ -897,6 +900,10 @@ export function decideFromEvidence(
   }
   const fr = total > 0 ? contra / total : 0
   const sr = total > 0 ? support / total : 0
+
+  // ── Debug logs ──
+  console.log(`[factEngine] support_count=${support} contradict_count=${contra} total_fc=${total}`)
+  console.log(`[factEngine] is_common_fact=n/a (Gemini handles) news_count=${news.length} fresh=${freshArticles.length}`)
 
   // ════════════════════════════════════════════════════════════════════════
   // STEP 5b: ROUTING DECISION

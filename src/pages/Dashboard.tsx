@@ -9,7 +9,7 @@ import {
 } from '../services/api'
 import { runFactEngine, performRealityCheck } from '../services/factEngine'
 import { computeViralityScore } from '../services/viralityEngine'
-import { geminiReason } from '../services/geminiEngine'
+import { geminiReason, countEvidence, applyFinalVerdictRules } from '../services/geminiEngine'
 import type { VerificationEntry } from '../context/VerifyContext'
 import type { FactCheckClaim } from '../services/api'
 import SharedLayout from '../components/SharedLayout'
@@ -326,7 +326,30 @@ export default function Dashboard() {
   useEffect(() => {
     setTrendLoad(true)
     fetchTrendingIndiaTopics()
-      .then(tc => setTrending(tc))
+      .then(tc => {
+        // Filter to last 30 days and deduplicate
+        const now = new Date()
+        const seen = new Set<string>()
+        const filtered = tc
+          .filter(c => {
+            const reviewDate = c.claimReview[0]?.reviewDate
+            if (!reviewDate) return true // keep if no date
+            const diffDays = (now.getTime() - new Date(reviewDate).getTime()) / (1000 * 60 * 60 * 24)
+            return diffDays <= 30
+          })
+          .filter(c => {
+            const key = c.text.slice(0, 80).toLowerCase()
+            if (seen.has(key)) return false
+            seen.add(key)
+            return true
+          })
+          .sort((a, b) => {
+            const da = a.claimReview[0]?.reviewDate ?? ''
+            const db = b.claimReview[0]?.reviewDate ?? ''
+            return new Date(db).getTime() - new Date(da).getTime()
+          })
+        setTrending(filtered.length > 0 ? filtered : tc) // fallback to all if none pass filter
+      })
       .finally(() => setTrendLoad(false))
   }, [])
 
@@ -455,11 +478,17 @@ export default function Dashboard() {
         return
       }
 
-      // Merge: Gemini overrides verdict + confidence + reasoning if successful
-      const finalVerdict    = geminiResult?.verdict    ?? structured.verdict
-      const finalConfidence = geminiResult?.confidence ?? structured.credibility_score
-      const finalReasoning  = geminiResult?.explanation ?? structured.reasoning
-      const finalKeyFact    = geminiResult?.key_fact    ?? structured.key_fact
+      // ── Apply final verdict rules (is_common_fact, evidence counts) ─────
+      const evidenceCounts = countEvidence(claims, newsRes)
+      const finalResult    = applyFinalVerdictRules(geminiResult, evidenceCounts)
+
+      const finalVerdict    = finalResult?.verdict    ?? structured.verdict
+      const finalConfidence = finalResult?.confidence ?? structured.credibility_score
+      const finalReasoning  = finalResult?.explanation ?? structured.reasoning
+      const finalKeyFact    = finalResult?.key_fact    ?? structured.key_fact
+
+      // Debug log
+      console.log(`[Dashboard] support=${evidenceCounts.support_count} contradict=${evidenceCounts.contradict_count} is_common_fact=${geminiResult?.is_common_fact ?? false} finalVerdict=${finalVerdict} confidence=${finalConfidence}`)
 
       const entry: VerificationEntry = {
         id: `vcr-${Date.now()}`,

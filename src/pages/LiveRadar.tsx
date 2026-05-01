@@ -20,6 +20,7 @@ import {
 import {
   loadOrFetchHeadlines, forceRefresh, getCooldownRemaining,
   getLastFetchedAt, isGNewsKeyConfigured, DAILY_TTL_MS,
+  getNextBatch, resetNewsIndex, NEWS_PAGE_SIZE,
 } from '../services/newsCache'
 import { runFactEngine } from '../services/factEngine'
 import type { NewsArticle, FactCheckClaim } from '../services/api'
@@ -224,15 +225,34 @@ export default function LiveRadar() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []) // ← EMPTY [] — load ONCE on mount, never re-run
 
-  // ── Manual refresh ─────────────────────────────────────────────────────────
+  // ── Manual refresh ─ cycles through stored articles, fetches only when needed ─
   const handleUpdateNews = useCallback(async () => {
     if (isRefreshing) return
+
+    // Step 1: If we have stored articles, show the NEXT batch from cache
+    if (allArticles.length > NEWS_PAGE_SIZE) {
+      const { batch, index, total, wrapped } = getNextBatch(allArticles)
+      setVisibleCount(NEWS_PAGE_SIZE)
+      // Re-order allArticles so next PAGE_SIZE are at top (rotate array)
+      const rotated = index > 0
+        ? [...allArticles.slice(index), ...allArticles.slice(0, index)]
+        : allArticles
+      setAllArticles(rotated)
+      const msg = wrapped
+        ? `↺ Cycled back to start. ${total} articles total.`
+        : `➡ Showing articles ${index + 1}–${Math.min(index + NEWS_PAGE_SIZE, total)} of ${total}.`
+      setRefreshMsg({ ok: true, text: msg })
+      setTimeout(() => setRefreshMsg(null), 4_000)
+      return
+    }
+
+    // Step 2: Not enough cached articles — do a network refresh
     setIsRefreshing(true)
     setRefreshMsg(null)
-
     const result = await forceRefresh()
     if (result.ok && result.articles.length > 0) {
-      setAllArticles(result.articles)   // hotspots auto-update via useMemo
+      resetNewsIndex()
+      setAllArticles(result.articles)
       setDataSource('api')
       setCacheAgeMs(0)
       setLastFetchedAt(getLastFetchedAt())
@@ -245,7 +265,7 @@ export default function LiveRadar() {
     setIsRefreshing(false)
     setTimeout(() => setRefreshMsg(null), 5_000)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isRefreshing, cooldownTimerFn])
+  }, [isRefreshing, allArticles, cooldownTimerFn])
 
 
   // ── Derived data via useMemo ───────────────────────────────────────────────
