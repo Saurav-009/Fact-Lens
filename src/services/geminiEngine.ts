@@ -15,7 +15,7 @@ import { classifyClaimIntent, extractClaimedYear } from './factEngine'
 import type { ViralityResult } from './viralityEngine'
 
 const GEMINI_KEY = import.meta.env.VITE_GEMINI_API_KEY as string | undefined
-const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent'
+const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -309,7 +309,7 @@ export async function geminiReason(
 ): Promise<GeminiVerdict | null> {
 
   if (!GEMINI_KEY) {
-    console.warn('[Gemini] ⚠ VITE_GEMINI_API_KEY not set — skipping Gemini layer.')
+    console.error('[FactLens Gemini] VITE_GEMINI_API_KEY not set — falling back to factEngine.')
     return null
   }
 
@@ -326,9 +326,10 @@ export async function geminiReason(
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }] }],
         generationConfig: {
-          temperature:     0.1,   // deterministic
-          topP:            0.8,
-          maxOutputTokens: 512,
+          temperature:      0.1,   // deterministic
+          topP:             0.8,
+          maxOutputTokens:  1024,
+          responseMimeType: 'application/json',
         },
       }),
     })
@@ -337,7 +338,7 @@ export async function geminiReason(
 
     if (!res.ok) {
       const err = await res.text().catch(() => res.statusText)
-      console.warn(`[Gemini] API error ${res.status}:`, err)
+      console.error(`[FactLens Gemini] API error ${res.status}:`, err)
       return null
     }
 
@@ -347,25 +348,25 @@ export async function geminiReason(
 
     const text = data.candidates?.[0]?.content?.parts?.[0]?.text
     if (!text) {
-      console.warn('[Gemini] Empty response from API')
+      console.error('[FactLens Gemini] Empty response from API:', JSON.stringify(data).slice(0, 300))
       return null
     }
 
     const parsed = parseGeminiResponse(text)
     if (!parsed) {
-      console.warn('[Gemini] Could not parse JSON:', text.slice(0, 200))
+      console.error('[FactLens Gemini] Could not parse JSON:', text.slice(0, 300))
       return null
     }
 
-    console.info(`[Gemini] ✅ type=${parsed.type} is_common_fact=${parsed.is_common_fact} verdict=${parsed.verdict} (${parsed.confidence}%)`)
+    console.info(`[FactLens Gemini] ✅ type=${parsed.type} is_common_fact=${parsed.is_common_fact} verdict=${parsed.verdict} (${parsed.confidence}%)`)
     return parsed
 
   } catch (err) {
     clearTimeout(timeout)
     if ((err as Error).name === 'AbortError') {
-      console.warn('[Gemini] ⏱ Timed out or aborted after 12s')
+      console.error('[FactLens Gemini] Timed out or aborted after 12s')
     } else {
-      console.warn('[Gemini] Network error:', (err as Error).message)
+      console.error('[FactLens Gemini] Network error:', (err as Error).message)
     }
     return null
   }

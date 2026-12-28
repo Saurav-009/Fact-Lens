@@ -40,7 +40,8 @@ export interface StructuredResult {
   claim_type:        ClaimType
   topic:             string[]
   verdict:           VerdictLabel
-  credibility_score: number   // REFUTED:0–30 | SUPPORTED:80–100 | UNCERTAIN:40–70
+  confidence:        number   // AI/engine certainty in the verdict (0–100)
+  credibility_score: number   // Verdict-aligned score: SUPPORTED=C, REFUTED=100-C, UNCERTAIN<=50
   reasoning:         string   // explicit mismatch comparison
   key_fact:          string   // correct fact (if claim is wrong)
   evidence_log:      EvidenceItem[]
@@ -48,6 +49,14 @@ export interface StructuredResult {
   reality_check?:    RealityCheckResult  // pre-filter result
   evidence_count?:   number              // total evidence pieces found
   news_count?:       number              // news articles found
+}
+
+/** Single source of truth for converting (verdict, confidence) -> credibility_score */
+export function computeCredibilityScore(verdict: VerdictLabel, confidence: number): number {
+  const c = Math.min(100, Math.max(0, Math.round(confidence)))
+  if (verdict === 'SUPPORTED') return c
+  if (verdict === 'REFUTED')   return Math.max(5, 100 - c)
+  return Math.min(c, 50)
 }
 
 // ─── REALITY CHECK TYPES ──────────────────────────────────────────────────────
@@ -1262,6 +1271,7 @@ export function runFactEngine(
       claim_type:        fact.claimType ?? claim_type,
       topic:             fact.topics,
       verdict,
+      confidence:        Math.round(rawScore * 100),
       credibility_score,
       reasoning,
       key_fact:          fact.key_fact,
@@ -1279,6 +1289,7 @@ export function runFactEngine(
       claim_type,
       topic: topics,
       verdict: 'REFUTED' as VerdictLabel,
+      confidence: 98,
       credibility_score: 2,
       reasoning: `⚠ ${reality_check.reason}`,
       key_fact: reality_check.reason,
@@ -1302,12 +1313,8 @@ export function runFactEngine(
   // STEP 4+5 — Build evidence with stances (verdict-aware sorting)
   const evidence_log = buildEvidenceFromAPI(relevantClaims, news, topics, verdict)
 
-  // Align credibility_score with verdict for the API fallback path
-  const credibility_score = verdict === 'REFUTED'
-    ? Math.max(5, 100 - confidence)
-    : verdict === 'UNCERTAIN'
-      ? Math.min(confidence, 50)
-      : confidence
+  // Align credibility_score with verdict via single source of truth
+  const credibility_score = computeCredibilityScore(verdict, confidence)
 
   // STEP 6 — Key Fact (auto-correct or best available)
   const topContradicting = evidence_log.find(e => e.stance === 'CONTRADICTING')
@@ -1346,6 +1353,7 @@ export function runFactEngine(
     claim_type,
     topic: topics,
     verdict,
+    confidence,
     credibility_score,
     reasoning,
     key_fact,

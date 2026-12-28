@@ -7,7 +7,7 @@ import {
   ratingToVerdict, extractClaimFromUrl, detectInputType,
   getLastNewsTimeRange,
 } from '../services/api'
-import { runFactEngine, performRealityCheck } from '../services/factEngine'
+import { runFactEngine, performRealityCheck, computeCredibilityScore } from '../services/factEngine'
 import { computeViralityScore } from '../services/viralityEngine'
 import { geminiReason, countEvidence, applyFinalVerdictRules } from '../services/geminiEngine'
 import type { VerificationEntry } from '../context/VerifyContext'
@@ -490,17 +490,14 @@ export default function Dashboard() {
       const finalResult    = applyFinalVerdictRules(geminiResult, evidenceCounts)
 
       const finalVerdict     = finalResult?.verdict     ?? structured.verdict
-      const finalConfidence  = finalResult?.confidence  ?? structured.credibility_score
-      const finalCredibility = finalVerdict === 'REFUTED'
-        ? Math.max(5, 100 - finalConfidence)
-        : finalVerdict === 'UNCERTAIN'
-          ? Math.min(finalConfidence, 50)
-          : finalConfidence
+      const finalConfidence  = finalResult?.confidence  ?? structured.confidence
+      const finalCredibility = computeCredibilityScore(finalVerdict, finalConfidence)
+      const decisionSource: 'gemini' | 'fallback' = finalResult ? 'gemini' : 'fallback'
       const finalReasoning   = finalResult?.explanation ?? structured.reasoning
       const finalKeyFact     = finalResult?.key_fact    ?? structured.key_fact
 
       // Debug log
-      console.log(`[Dashboard] support=${evidenceCounts.support_count} contradict=${evidenceCounts.contradict_count} is_common_fact=${geminiResult?.is_common_fact ?? false} finalVerdict=${finalVerdict} confidence=${finalConfidence} credibility=${finalCredibility}`)
+      console.log(`[Dashboard] source=${decisionSource} support=${evidenceCounts.support_count} contradict=${evidenceCounts.contradict_count} is_common_fact=${geminiResult?.is_common_fact ?? false} finalVerdict=${finalVerdict} confidence=${finalConfidence} credibility=${finalCredibility}`)
 
       const entry: VerificationEntry = {
         id: `vcr-${Date.now()}`,
@@ -508,6 +505,7 @@ export default function Dashboard() {
         verdict:           finalVerdict,
         confidence:        finalConfidence,
         credibility_score: finalCredibility,
+        decisionSource,
         summary:           finalReasoning,
         reasoning:         finalReasoning,
         explanation:       finalReasoning,
