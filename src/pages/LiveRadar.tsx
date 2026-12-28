@@ -353,6 +353,15 @@ export default function LiveRadar() {
       const decisionSource: 'gemini' | 'fallback' = finalResult ? 'gemini' : 'fallback'
       const finalReasoning   = finalResult?.explanation ?? structured.reasoning
       const finalKeyFact     = finalResult?.key_fact    ?? structured.key_fact
+      const finalEvidenceLog = structured.evidence_log.length > 0
+        ? structured.evidence_log
+        : (geminiResult?.grounding_sources ?? []).map(gs => ({
+            source:  'Google Search Grounding',
+            title:   gs.title || gs.url,
+            insight: gs.title || 'Live web grounding source',
+            stance:  'NEUTRAL' as const,
+            url:     gs.url,
+          }))
 
       console.log(`[LiveRadar] source=${decisionSource} finalVerdict=${finalVerdict} confidence=${finalConfidence} credibility=${finalCredibility}`)
 
@@ -369,7 +378,7 @@ export default function LiveRadar() {
         key_fact:          finalKeyFact,
         claim_type:        structured.claim_type,
         topic:             structured.topic,
-        evidence_log:      structured.evidence_log,
+        evidence_log:      finalEvidenceLog,
         claims, sentiment: sentRes, news: newsRes,
         category:          detectCategory(text),
         source:            sourceName,

@@ -495,6 +495,15 @@ export default function Dashboard() {
       const decisionSource: 'gemini' | 'fallback' = finalResult ? 'gemini' : 'fallback'
       const finalReasoning   = finalResult?.explanation ?? structured.reasoning
       const finalKeyFact     = finalResult?.key_fact    ?? structured.key_fact
+      const finalEvidenceLog = structured.evidence_log.length > 0
+        ? structured.evidence_log
+        : (geminiResult?.grounding_sources ?? []).map(gs => ({
+            source:  'Google Search Grounding',
+            title:   gs.title || gs.url,
+            insight: gs.title || 'Live web grounding source',
+            stance:  'NEUTRAL' as const,
+            url:     gs.url,
+          }))
 
       // Debug log
       console.log(`[Dashboard] source=${decisionSource} support=${evidenceCounts.support_count} contradict=${evidenceCounts.contradict_count} is_common_fact=${geminiResult?.is_common_fact ?? false} finalVerdict=${finalVerdict} confidence=${finalConfidence} credibility=${finalCredibility}`)
@@ -512,7 +521,7 @@ export default function Dashboard() {
         key_fact:          finalKeyFact,
         claim_type:        structured.claim_type,
         topic:             structured.topic,
-        evidence_log:      structured.evidence_log,
+        evidence_log:      finalEvidenceLog,
         claims,
         sentiment: sentRes,
         news: newsRes,

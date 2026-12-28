@@ -19,14 +19,15 @@ const VERIFY_ENDPOINT = '/.netlify/functions/verify'
 // ── Public types ──────────────────────────────────────────────────────────────
 
 export interface GeminiVerdict {
-  verdict:        VerdictLabel
-  confidence:     number        // 0–100
-  explanation:    string
-  key_fact:       string
-  risk_flag:      boolean
-  is_common_fact: boolean       // true = widely known stable fact
-  type:           'fact' | 'news' | 'unknown'
-  source:         'gemini'
+  verdict:           VerdictLabel
+  confidence:        number        // 0–100
+  explanation:       string
+  key_fact:          string
+  risk_flag:         boolean
+  is_common_fact:    boolean       // true = widely known stable fact
+  type:              'fact' | 'news' | 'unknown'
+  source:            'gemini'
+  grounding_sources?: Array<{ title: string; url: string }>
 }
 
 export interface EvidenceCounts {
@@ -194,7 +195,11 @@ function buildPrompt(
 
   const structuredInput = buildStructuredInput(claim, claims, news)
 
+  const currentDate = new Date().toISOString().slice(0, 10)
+
   return `You are FactLens — a professional AI fact-checker for Indian and global claims.
+Current Date: ${currentDate} (IST)
+IMPORTANT DATE RULE: Events on or before ${currentDate} are NOT future events. Evaluate them using the provided news/fact-checks AND any live Google Search grounding results. Never dismiss a 2026 or earlier event as a "future event" if it is on or before ${currentDate}.
 
 INPUT (structured JSON):
 ${structuredInput}
@@ -267,8 +272,15 @@ Respond with ONLY valid JSON (no markdown, no text outside):
 // ── Parse Gemini JSON response safely ────────────────────────────────────────
 function parseGeminiResponse(text: string): GeminiVerdict | null {
   try {
-    const cleaned = text.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim()
-    const parsed  = JSON.parse(cleaned) as Record<string, unknown>
+    let cleaned = text.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim()
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(cleaned) as Record<string, unknown>
+    } catch {
+      const jsonMatch = cleaned.match(/\{[\s\S]*\}/)
+      if (!jsonMatch) return null
+      parsed = JSON.parse(jsonMatch[0]) as Record<string, unknown>
+    }
 
     // Accept both "Supported" and "SUPPORTED"
     const rawVerdict   = (parsed.verdict as string ?? '').toUpperCase()
@@ -329,10 +341,16 @@ export async function geminiReason(
     }
 
     const data = await res.json() as {
-      candidates?: { content?: { parts?: { text?: string }[] } }[]
+      candidates?: {
+        content?: { parts?: { text?: string }[] }
+        groundingMetadata?: {
+          groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>
+        }
+      }[]
     }
 
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text
+    const candidate = data.candidates?.[0]
+    const text = candidate?.content?.parts?.[0]?.text
     if (!text) {
       console.error('[FactLens Gemini] Empty response from API:', JSON.stringify(data).slice(0, 300))
       return null
@@ -342,6 +360,16 @@ export async function geminiReason(
     if (!parsed) {
       console.error('[FactLens Gemini] Could not parse JSON:', text.slice(0, 300))
       return null
+    }
+
+    const groundingSources = (candidate?.groundingMetadata?.groundingChunks ?? [])
+      .map(c => ({ title: c.web?.title?.trim() ?? '', url: c.web?.uri?.trim() ?? '' }))
+      .filter(s => s.url)
+      .slice(0, 6)
+
+    if (groundingSources.length > 0) {
+      parsed.grounding_sources = groundingSources
+      console.info(`[FactLens Gemini] Grounding sources (${groundingSources.length}):`, groundingSources)
     }
 
     console.info(`[FactLens Gemini] ✅ type=${parsed.type} is_common_fact=${parsed.is_common_fact} verdict=${parsed.verdict} (${parsed.confidence}%)`)

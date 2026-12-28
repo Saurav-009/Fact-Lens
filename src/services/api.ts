@@ -344,18 +344,40 @@ async function fetchRSSFallback(query: string, signal?: AbortSignal): Promise<Ne
 //
 // Results are cached 5 minutes in memory to avoid redundant calls.
 
+const SEARCH_STOP_WORDS = new Set([
+  'the', 'is', 'in', 'for', 'a', 'an', 'near', 'occurred', 'after', 'you', 'need',
+  'to', 'of', 'on', 'at', 'by', 'with', 'from', 'that', 'this', 'was', 'were',
+  'are', 'be', 'been', 'being', 'has', 'have', 'had', 'will', 'would', 'could',
+  'should', 'everything', 'know', 'what', 'when', 'where', 'which', 'who', 'why',
+  'how', 'about', 'into', 'over', 'under', 'all', 'its', 'their', 'our', 'your',
+  'january', 'february', 'march', 'april', 'may', 'june', 'july', 'august',
+  'september', 'october', 'november', 'december', '2024', '2025', '2026',
+])
+
+function extractNewsSearchKeywords(claim: string): string {
+  const words = claim.trim().split(/\s+/)
+  if (words.length <= 6) return claim.trim()
+  const keywords = words
+    .map(w => w.replace(/[^a-zA-Z0-9-]/g, ''))
+    .filter(w => w.length > 2 && !SEARCH_STOP_WORDS.has(w.toLowerCase()))
+  const unique = [...new Set(keywords)]
+  return (unique.length >= 2 ? unique.slice(0, 6) : words.slice(0, 6)).join(' ')
+}
+
 export async function fetchNewsData(
   query:  string,
   signal?: AbortSignal
 ): Promise<NewsArticle[]> {
-  const cacheKey = query.slice(0, 100).toLowerCase().trim()
+  const searchQuery = extractNewsSearchKeywords(query)
+  const cacheKey = searchQuery.slice(0, 100).toLowerCase().trim()
   const cached   = newsCache.get(cacheKey)
   if (cached && Date.now() - cached.ts < NEWS_CACHE_TTL) {
     console.log(`[fetchNewsData] Memory cache hit for "${cacheKey.slice(0,40)}" (${cached.articles.length} articles)`)
     return cached.articles
   }
 
-  const netlifyArticles = await fetchNewsViaNetlify(query, signal)
+  console.log(`[fetchNewsData] Search query: "${searchQuery}" (from: "${query.slice(0, 60)}")`)
+  const netlifyArticles = await fetchNewsViaNetlify(searchQuery, signal)
   console.log(`GNEWS+NEWSAPI articles: ${netlifyArticles.length}  timeRange: ${_lastNewsTimeRange}`)
 
   // ── STRICT CLIENT-SIDE 30-DAY FILTER ────────────────────────────────────────
@@ -372,7 +394,7 @@ export async function fetchNewsData(
   // Step 2: RSS fallback if still < 3 results
   if (merged.length < 3) {
     try {
-      const rss = await fetchRSSFallback(query, signal)
+      const rss = await fetchRSSFallback(searchQuery, signal)
       merged = dedupArticles(sortByDate([...merged, ...rss])).slice(0, 10)
     } catch (e) { console.warn('[RSS Fallback error]', e) }
   }
