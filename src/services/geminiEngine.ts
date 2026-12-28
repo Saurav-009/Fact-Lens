@@ -18,16 +18,40 @@ const VERIFY_ENDPOINT = '/.netlify/functions/verify'
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
+export type GeminiSentimentLabel = 'Neutral' | 'Alarmist' | 'Misleading' | 'Positive' | 'Negative'
+
 export interface GeminiVerdict {
-  verdict:           VerdictLabel
-  confidence:        number        // 0–100
-  explanation:       string
-  key_fact:          string
-  risk_flag:         boolean
-  is_common_fact:    boolean       // true = widely known stable fact
-  type:              'fact' | 'news' | 'unknown'
-  source:            'gemini'
+  verdict:            VerdictLabel
+  confidence:         number        // 0–100
+  explanation:        string
+  key_fact:           string
+  risk_flag:          boolean
+  is_common_fact:     boolean       // true = widely known stable fact
+  type:               'fact' | 'news' | 'unknown'
+  source:             'gemini'
+  sensationalism_score?: number     // 0–10 (0 = neutral/factual, 10 = extreme clickbait)
+  sentiment_label?:   GeminiSentimentLabel
   grounding_sources?: Array<{ title: string; url: string }>
+}
+
+/** Convert Gemini sensationalism_score (0–10) + sentiment_label into SentimentScore[] for UI */
+export function geminiToSentimentScores(
+  sensationalismScore?: number,
+  sentimentLabel?: GeminiSentimentLabel
+): SentimentScore[] {
+  const sens = Math.min(10, Math.max(0, Number.isFinite(sensationalismScore) ? Number(sensationalismScore) : 1))
+  const neg = Math.round((sens / 10) * 100) / 100
+  const pos = sentimentLabel === 'Positive'
+    ? Math.max(0.25, Math.round((1 - neg) * 100) / 100)
+    : sentimentLabel === 'Neutral'
+      ? Math.round(((1 - neg) * 0.5) * 100) / 100
+      : Math.round(((1 - neg) * 0.2) * 100) / 100
+  const neu = Math.max(0, Math.round((1 - neg - pos) * 100) / 100)
+  return [
+    { label: 'negative', score: neg },
+    { label: 'positive', score: pos },
+    { label: 'neutral',  score: neu },
+  ]
 }
 
 export interface EvidenceCounts {
@@ -264,6 +288,8 @@ Respond with ONLY valid JSON (no markdown, no text outside):
   "is_common_fact": true | false,
   "verdict": "Supported" | "Refuted" | "Uncertain" | "Misleading",
   "confidence": <integer 0-100 representing certainty in the verdict>,
+  "sensationalism_score": <integer 0-10 where 0 is neutral/factual tone and 10 is extreme sensationalism/clickbait>,
+  "sentiment_label": "Neutral" | "Alarmist" | "Misleading" | "Positive" | "Negative",
   "reason": "<2-3 sentences. If is_common_fact, state the well-known fact. If news, cite publisher + age_label>",
   "key_fact": "<Single most important confirmed or corrected fact that DIRECTLY answers the submitted claim>"
 }`
@@ -294,6 +320,16 @@ function parseGeminiResponse(text: string): GeminiVerdict | null {
       ? (parsed.type as GeminiVerdict['type'])
       : 'unknown'
 
+    const validSentiments: GeminiSentimentLabel[] = ['Neutral', 'Alarmist', 'Misleading', 'Positive', 'Negative']
+    const rawSent = String(parsed.sentiment_label ?? '')
+    const sentiment_label = validSentiments.includes(rawSent as GeminiSentimentLabel)
+      ? (rawSent as GeminiSentimentLabel)
+      : undefined
+    const rawSens = Number(parsed.sensationalism_score)
+    const sensationalism_score = Number.isFinite(rawSens)
+      ? Math.min(10, Math.max(0, Math.round(rawSens)))
+      : undefined
+
     return {
       verdict,
       confidence:     Math.min(100, Math.max(0, Number(parsed.confidence) || 50)),
@@ -303,6 +339,8 @@ function parseGeminiResponse(text: string): GeminiVerdict | null {
       is_common_fact: Boolean(parsed.is_common_fact),
       type,
       source:         'gemini',
+      sensationalism_score,
+      sentiment_label,
     }
   } catch {
     return null

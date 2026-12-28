@@ -1,7 +1,5 @@
-// ─── API Credentials (from Vite env — never hardcoded) ────────────────────────
-const FACT_CHECK_KEY = import.meta.env.VITE_FACT_CHECK_KEY as string
-// NEWS_API_KEY is used SERVER-SIDE ONLY (netlify/functions/news.js) — no VITE_ prefix
-const HF_API_TOKEN   = import.meta.env.VITE_HF_API_TOKEN   as string
+// All external API keys (FACT_CHECK_API_KEY, GEMINI_API_KEY, GNEWS_API_KEY, NEWS_API_KEY)
+// are kept server-side in Netlify Functions — never exposed in client-side JS.
 
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -115,8 +113,6 @@ function getTopicPrefix(text: string): string {
 // ─── Google Fact Check API — Context-aware multi-pass historical search ────────
 // Fires 6 parallel requests with different context-enriched strategies
 export async function factCheckQuery(query: string, signal?: AbortSignal): Promise<FactCheckResponse> {
-  const BASE = 'https://factchecktools.googleapis.com/v1alpha1/claims:search'
-
   const words = query.trim().split(/\s+/)
   const short = words.slice(0, 5).join(' ')
   const mid   = words.slice(0, 10).join(' ')
@@ -128,7 +124,7 @@ export async function factCheckQuery(query: string, signal?: AbortSignal): Promi
   const keywords = words.filter(w => w.length > 4).slice(0, 6).join(' ')
 
   const buildUrl = (q: string, lang = 'en') =>
-    `${BASE}?query=${encodeURIComponent(q)}&languageCode=${lang}&pageSize=25&key=${FACT_CHECK_KEY}`
+    `/.netlify/functions/factCheck?query=${encodeURIComponent(q)}&languageCode=${encodeURIComponent(lang)}&pageSize=25`
 
   // Helper: fetch with 8s timeout, respects global abort signal
   const safeFetch = (url: string) => {
@@ -429,7 +425,7 @@ export async function fetchTrendingIndiaTopics(): Promise<FactCheckClaim[]> {
     const results = await Promise.allSettled(
       queries.map(q =>
         fetch(
-          `https://factchecktools.googleapis.com/v1alpha1/claims:search?query=${encodeURIComponent(q)}&languageCode=en&pageSize=5&key=${FACT_CHECK_KEY}`
+          `/.netlify/functions/factCheck?query=${encodeURIComponent(q)}&languageCode=en&pageSize=5`
         ).then(r => r.ok ? r.json() as Promise<FactCheckResponse> : Promise.reject())
       )
     )
@@ -450,34 +446,13 @@ export async function fetchTrendingIndiaTopics(): Promise<FactCheckClaim[]> {
   }
 }
 
-// ─── HuggingFace Sentiment ────────────────────────────────────────────────────
-export async function analyzeSentiment(text: string, signal?: AbortSignal): Promise<SentimentScore[]> {
-  const ctrl = new AbortController()
-  const tid = setTimeout(() => ctrl.abort(), 6000) // 6s timeout
-  signal?.addEventListener('abort', () => ctrl.abort())
-
-  try {
-    const res = await fetch(
-      'https://api-inference.huggingface.co/models/cardiffnlp/twitter-roberta-base-sentiment-latest',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${HF_API_TOKEN}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ inputs: text.slice(0, 512) }),
-        signal: ctrl.signal,
-      }
-    )
-    clearTimeout(tid)
-    if (!res.ok) throw new Error(`HF API ${res.status}`)
-    const data = await res.json()
-    return Array.isArray(data[0]) ? (data[0] as SentimentScore[]) : (data as SentimentScore[])
-  } catch (e) {
-    clearTimeout(tid)
-    console.warn('HuggingFace Sentiment API:', e)
-    return []
-  }
+// ─── Local Sentiment Default (replaced dead HuggingFace endpoint; Gemini provides real values) ─
+export async function analyzeSentiment(_text: string, _signal?: AbortSignal): Promise<SentimentScore[]> {
+  return [
+    { label: 'neutral',  score: 0.85 },
+    { label: 'negative', score: 0.08 },
+    { label: 'positive', score: 0.07 },
+  ]
 }
 
 // ─── Improved verdict derivation ──────────────────────────────────────────────

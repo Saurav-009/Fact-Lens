@@ -326,7 +326,9 @@ export default function Verdict() {
                   <div className="space-y-4">
                     <div className="flex items-center gap-2 text-primary font-bold text-sm">
                       <span className="material-symbols-outlined">analytics</span> SENTIMENT &amp; BIAS
-                      {!hasSentiment && <span className="text-[10px] text-outline font-normal">(model loading…)</span>}
+                      {current.sentiment_label
+                        ? <span className="text-[10px] text-on-surface-variant font-semibold">({current.sentiment_label})</span>
+                        : !hasSentiment && <span className="text-[10px] text-outline font-normal">(model loading…)</span>}
                     </div>
                     <div className="bg-surface-container-lowest p-4 rounded-lg space-y-4">
                       <div className="flex justify-between items-center text-xs">

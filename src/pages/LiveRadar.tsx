@@ -23,7 +23,7 @@ import {
 } from '../services/newsCache'
 import { runFactEngine, computeCredibilityScore } from '../services/factEngine'
 import { computeViralityScore } from '../services/viralityEngine'
-import { geminiReason, countEvidence, applyFinalVerdictRules } from '../services/geminiEngine'
+import { geminiReason, countEvidence, applyFinalVerdictRules, geminiToSentimentScores } from '../services/geminiEngine'
 import type { NewsArticle, FactCheckClaim } from '../services/api'
 import type { VerificationEntry } from '../context/VerifyContext'
 import SharedLayout from '../components/SharedLayout'
@@ -365,6 +365,10 @@ export default function LiveRadar() {
 
       console.log(`[LiveRadar] source=${decisionSource} finalVerdict=${finalVerdict} confidence=${finalConfidence} credibility=${finalCredibility}`)
 
+      const finalSentiment = geminiResult && (geminiResult.sensationalism_score !== undefined || geminiResult.sentiment_label)
+        ? geminiToSentimentScores(geminiResult.sensationalism_score, geminiResult.sentiment_label)
+        : sentRes
+
       const entry: VerificationEntry = {
         id:                `vcr-${Date.now()}`,
         claim:             text.length > 200 ? text.slice(0, 200) + '…' : text,
@@ -372,6 +376,8 @@ export default function LiveRadar() {
         confidence:        finalConfidence,
         credibility_score: finalCredibility,
         decisionSource,
+        sentiment_label:   geminiResult?.sentiment_label,
+        sensationalism_score: geminiResult?.sensationalism_score,
         summary:           finalReasoning,
         reasoning:         finalReasoning,
         explanation:       finalReasoning,
@@ -379,7 +385,7 @@ export default function LiveRadar() {
         claim_type:        structured.claim_type,
         topic:             structured.topic,
         evidence_log:      finalEvidenceLog,
-        claims, sentiment: sentRes, news: newsRes,
+        claims, sentiment: finalSentiment, news: newsRes,
         category:          detectCategory(text),
         source:            sourceName,
         timestamp:         new Date().toISOString(),

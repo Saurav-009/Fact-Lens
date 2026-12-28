@@ -9,7 +9,7 @@ import {
 } from '../services/api'
 import { runFactEngine, performRealityCheck, computeCredibilityScore } from '../services/factEngine'
 import { computeViralityScore } from '../services/viralityEngine'
-import { geminiReason, countEvidence, applyFinalVerdictRules } from '../services/geminiEngine'
+import { geminiReason, countEvidence, applyFinalVerdictRules, geminiToSentimentScores } from '../services/geminiEngine'
 import type { VerificationEntry } from '../context/VerifyContext'
 import type { FactCheckClaim } from '../services/api'
 import SharedLayout from '../components/SharedLayout'
@@ -508,6 +508,10 @@ export default function Dashboard() {
       // Debug log
       console.log(`[Dashboard] source=${decisionSource} support=${evidenceCounts.support_count} contradict=${evidenceCounts.contradict_count} is_common_fact=${geminiResult?.is_common_fact ?? false} finalVerdict=${finalVerdict} confidence=${finalConfidence} credibility=${finalCredibility}`)
 
+      const finalSentiment = geminiResult && (geminiResult.sensationalism_score !== undefined || geminiResult.sentiment_label)
+        ? geminiToSentimentScores(geminiResult.sensationalism_score, geminiResult.sentiment_label)
+        : sentRes
+
       const entry: VerificationEntry = {
         id: `vcr-${Date.now()}`,
         claim: text.length > 200 ? text.slice(0, 200) + '\u2026' : text,
@@ -515,6 +519,8 @@ export default function Dashboard() {
         confidence:        finalConfidence,
         credibility_score: finalCredibility,
         decisionSource,
+        sentiment_label:   geminiResult?.sentiment_label,
+        sensationalism_score: geminiResult?.sensationalism_score,
         summary:           finalReasoning,
         reasoning:         finalReasoning,
         explanation:       finalReasoning,
@@ -523,7 +529,7 @@ export default function Dashboard() {
         topic:             structured.topic,
         evidence_log:      finalEvidenceLog,
         claims,
-        sentiment: sentRes,
+        sentiment: finalSentiment,
         news: newsRes,
         category: detectCategory(text),
         source: detectInputType(text, mediaFile ?? undefined) === 'url' ? 'Web URL'

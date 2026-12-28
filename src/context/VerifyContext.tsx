@@ -30,6 +30,8 @@ export interface VerificationEntry {
   news_count?: number           // news articles found
   news_time_range?: string      // cascading time bucket used: '24h', '24h + 7d', etc.
   decisionSource?: 'gemini' | 'fallback' // whether Gemini or local factEngine produced the verdict
+  sentiment_label?: string      // Gemini sentiment classification
+  sensationalism_score?: number // Gemini 0-10 sensationalism score
 }
 
 
