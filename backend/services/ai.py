@@ -4,9 +4,10 @@ services/ai.py — HuggingFace BART-large-mnli zero-shot classification
 Classifies the claim as Supported / Refuted / Uncertain and returns a confidence score.
 """
 
+import os
 import requests
 
-HF_API_TOKEN = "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"
+HF_API_TOKEN = os.environ.get("HF_API_TOKEN", "")
 HF_MODEL_URL = "https://api-inference.huggingface.co/models/facebook/bart-large-mnli"
 
 CANDIDATE_LABELS = [

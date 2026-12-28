@@ -5,10 +5,11 @@ Multi-pass search: fires 3 parallel queries (full, short, mid-length) for maximu
 Maps textual ratings to canonical verdicts: Supported / Refuted / Uncertain
 """
 
+import os
 import requests
 import concurrent.futures
 
-FACT_CHECK_KEY = "AIzaSyCzYjanda72LDJgR698VpgAX7McvIG6YBc"
+FACT_CHECK_KEY = os.environ.get("FACT_CHECK_KEY", "")
 FACT_CHECK_URL = "https://factchecktools.googleapis.com/v1alpha1/claims:search"
 
 # Regex-free sets for rating classification

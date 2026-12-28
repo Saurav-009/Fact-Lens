@@ -27,7 +27,7 @@ export const handler = async (event) => {
     }
   }
 
-  const apiKey = process.env.FACT_CHECK_API_KEY || process.env.VITE_FACT_CHECK_KEY
+  const apiKey = process.env.FACT_CHECK_KEY || process.env.FACT_CHECK_API_KEY || process.env.VITE_FACT_CHECK_KEY
   if (!apiKey) {
     return {
       statusCode: 500,
