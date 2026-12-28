@@ -60,17 +60,7 @@ export const handler = async (event) => {
 
   const cleanPrompt = prompt.slice(0, MAX_PROMPT_LENGTH)
 
-  const groundedPayload = JSON.stringify({
-    contents: [{ parts: [{ text: cleanPrompt }] }],
-    tools: [{ google_search: {} }],
-    generationConfig: {
-      temperature:     0.1,
-      topP:            0.8,
-      maxOutputTokens: 1024,
-    },
-  })
-
-  const fallbackPayload = JSON.stringify({
+  const payload = JSON.stringify({
     contents: [{ parts: [{ text: cleanPrompt }] }],
     generationConfig: {
       temperature:      0.1,
@@ -80,30 +70,22 @@ export const handler = async (event) => {
     },
   })
 
+  const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+
   let lastStatus = 502
   let lastBody   = JSON.stringify({ error: 'Upstream Gemini request failed' })
 
-  for (const model of GEMINI_MODELS) {
+  for (let i = 0; i < GEMINI_MODELS.length; i++) {
+    const model = GEMINI_MODELS[i]
     const endpoint = `${GEMINI_BASE}/${model}:generateContent?key=${apiKey}`
     try {
-      let res = await fetch(endpoint, {
+      const res = await fetch(endpoint, {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    groundedPayload,
+        body:    payload,
       })
 
-      let text = await res.text()
-
-      // If google_search tools are rejected (400/403), retry without tools
-      if (res.status === 400 || res.status === 403) {
-        console.warn(`[verify] ${model} grounded request returned HTTP ${res.status} — retrying without google_search`)
-        res = await fetch(endpoint, {
-          method:  'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body:    fallbackPayload,
-        })
-        text = await res.text()
-      }
+      const text = await res.text()
 
       if (res.status === 200) {
         return {
@@ -118,6 +100,7 @@ export const handler = async (event) => {
 
       if (res.status === 503 || res.status === 429) {
         console.warn(`[verify] ${model} returned HTTP ${res.status} — trying next model`)
+        if (i < GEMINI_MODELS.length - 1) await sleep(400)
         continue
       }
 
