@@ -14,8 +14,7 @@ import type { FactCheckClaim, NewsArticle, SentimentScore, VerdictLabel } from '
 import { classifyClaimIntent, extractClaimedYear } from './factEngine'
 import type { ViralityResult } from './viralityEngine'
 
-const GEMINI_KEY = import.meta.env.VITE_GEMINI_API_KEY as string | undefined
-const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
+const VERIFY_ENDPOINT = '/.netlify/functions/verify'
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -308,37 +307,24 @@ export async function geminiReason(
   signal?:   AbortSignal
 ): Promise<GeminiVerdict | null> {
 
-  if (!GEMINI_KEY) {
-    console.error('[FactLens Gemini] VITE_GEMINI_API_KEY not set — falling back to factEngine.')
-    return null
-  }
-
   const prompt     = buildPrompt(claim, claims, news, virality, sentiment)
   const controller = new AbortController()
   const timeout    = setTimeout(() => controller.abort(), 12_000)
   signal?.addEventListener('abort', () => controller.abort(), { once: true })
 
   try {
-    const res = await fetch(`${GEMINI_URL}?key=${GEMINI_KEY}`, {
+    const res = await fetch(VERIFY_ENDPOINT, {
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
       signal:  controller.signal,
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature:      0.1,   // deterministic
-          topP:             0.8,
-          maxOutputTokens:  1024,
-          responseMimeType: 'application/json',
-        },
-      }),
+      body: JSON.stringify({ prompt }),
     })
 
     clearTimeout(timeout)
 
     if (!res.ok) {
       const err = await res.text().catch(() => res.statusText)
-      console.error(`[FactLens Gemini] API error ${res.status}:`, err)
+      console.error(`[FactLens Gemini] Verify function error ${res.status}:`, err)
       return null
     }
 

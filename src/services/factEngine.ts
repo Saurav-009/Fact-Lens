@@ -810,14 +810,8 @@ export function decideFromEvidence(
     return { verdict: 'REFUTED', confidence: Math.max(45, conf), decisionSource: 'title-contradiction' }
   }
 
-  // ── STEP 5a: Detect contradiction keywords in recent news (desc+title) ────
-  // If ≥2 fresh news articles contain debunking language → REFUTED
-  const freshContradictions = freshArticles.filter(a => hasContradictionKeyword(a))
-  if (freshContradictions.length >= 2) {
-    const conf = Math.min(92, 55 + freshContradictions.length * 8 + newsScore.recentCount * 3 + conspiracyPenalty)
-    console.log('FINAL DECISION SOURCE: news-contradiction')
-    return { verdict: 'REFUTED', confidence: Math.max(40, conf), decisionSource: 'news-contradiction' }
-  }
+  // ── STEP 5a: Detect contradiction keywords in recent news (titles only) ───
+  // Description-only matches are too noisy on unrelated articles; only use titleContradictions.
 
   // ══════════════════════════════════════════════════════════════════════════
   // LAYER 1 — CLAIM INTELLIGENCE (Intent-aware routing)
@@ -921,21 +915,34 @@ export function decideFromEvidence(
   // Rule 3: Everything else → HYBRID (send to Gemini)
   // ════════════════════════════════════════════════════════════════════════
 
+  let result: { verdict: VerdictLabel; confidence: number; decisionSource: string }
   if (factWeight > 0.7 && freshArticles.length < 2 && total > 0) {
     // ── Rule 1: RECENT fact-check, no fresh news → trust fact-check ───────
     console.log('FINAL DECISION SOURCE: fact-check (recent, weight=' + factWeight.toFixed(2) + ')')
-    return decidFromFactChecks(claims, total, fr, sr, claimType, newsScore, negSent, posSent, conspiracyPenalty, 'fact-check-recent')
+    result = decidFromFactChecks(claims, total, fr, sr, claimType, newsScore, negSent, posSent, conspiracyPenalty, 'fact-check-recent')
 
   } else if (freshArticles.length >= 3) {
     // ── Rule 2: FRESH NEWS is primary signal ──────────────────────────────
     console.log('FINAL DECISION SOURCE: news (fresh articles=' + freshArticles.length + ')')
-    return decideFromNews(news, freshArticles, newsScore, negSent, posSent, conspiracyPenalty, totalEvidence(claims, news))
+    result = decideFromNews(news, freshArticles, newsScore, negSent, posSent, conspiracyPenalty, totalEvidence(claims, news))
 
   } else {
     // ── Rule 3: HYBRID — use both, weighted by fact freshness ─────────────
     console.log('FINAL DECISION SOURCE: hybrid (factWeight=' + factWeight.toFixed(2) + ', freshNews=' + freshArticles.length + ')')
-    return decideHybrid(claims, news, total, fr, sr, claimType, newsScore, negSent, posSent, conspiracyPenalty, factWeight, conspiracyFlag)
+    result = decideHybrid(claims, news, total, fr, sr, claimType, newsScore, negSent, posSent, conspiracyPenalty, factWeight, conspiracyFlag)
   }
+
+  // Guard: never return REFUTED when support === 0 && contradict === 0 (no fact-check or title contradictions)
+  if (support === 0 && contra === 0 && titleContradictions.length === 0 && result.verdict === 'REFUTED') {
+    console.log('[factEngine] Guard: support=0 & contradict=0 → overriding REFUTED to UNCERTAIN (cap 45)')
+    return {
+      verdict:        'UNCERTAIN',
+      confidence:     Math.min(45, result.confidence),
+      decisionSource: 'insufficient-evidence',
+    }
+  }
+
+  return result
 }
 
 /** Helper to count total evidence pieces */
