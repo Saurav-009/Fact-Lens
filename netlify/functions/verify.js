@@ -12,7 +12,7 @@ const CORS_HEADERS = {
   'Content-Type':                 'application/json',
 }
 
-const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
+const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent'
 const MAX_PROMPT_LENGTH = 16_000
 
 export const handler = async (event) => {

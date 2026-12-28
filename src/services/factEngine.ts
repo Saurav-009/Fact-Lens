@@ -677,9 +677,29 @@ function recencyWeight(article: NewsArticle): number {
   return 0
 }
 
+const OVERLAP_STOPWORDS = new Set([
+  'the', 'is', 'are', 'was', 'were', 'been', 'have', 'has', 'had', 'will', 'would',
+  'could', 'should', 'that', 'this', 'with', 'from', 'into', 'about', 'for', 'and',
+  'but', 'not', 'are', 'who', 'what', 'when', 'where', 'which', 'than', 'then',
+])
+
+function hasStrongClaimOverlap(article: NewsArticle, claim?: string): boolean {
+  if (!claim) return false
+  const claimTerms = [...new Set(
+    claim.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/)
+      .filter(w => w.length > 2 && !OVERLAP_STOPWORDS.has(w))
+  )]
+  if (claimTerms.length === 0) return false
+  const text = `${article.title ?? ''} ${article.description ?? ''}`.toLowerCase()
+  const matched = claimTerms.filter(t => text.includes(t)).length
+  const required = claimTerms.length <= 2 ? claimTerms.length : Math.max(2, Math.ceil(claimTerms.length * 0.5))
+  return matched >= required
+}
+
 function scoreNewsEvidence(
   news: NewsArticle[],
   topics: string[],
+  claim?: string,
 ): { confidence: number; trustedCount: number; factCheckerCount: number; recentCount: number; contradictionPenalty: number } {
   const relevant = filterRelevantNews(news, topics)
 
@@ -701,8 +721,8 @@ function scoreNewsEvidence(
     else if (tier === 2) { rawConfidence +=  9 + rWeight; trustedCount++ }
     else { rawConfidence += 4 + rWeight }   // unknown source — minimal base
 
-    // Contradiction penalty: article explicitly debunks / labels claim fake
-    if (hasContradictionKeyword(a)) contradictionPenalty += 30
+    // Contradiction penalty: only if article actually has strong overlap with the claim
+    if (hasContradictionKeyword(a) && hasStrongClaimOverlap(a, claim)) contradictionPenalty += 30
 
     if (ageDays <= 7) recentCount++
   }
@@ -749,9 +769,9 @@ const STRONG_CONTRADICTION_KEYWORDS = [
   'disinformation', 'misinformation', 'misleading', 'baseless', 'refuted',
 ]
 
-function titleHasStrongContradiction(article: NewsArticle): boolean {
+function titleHasStrongContradiction(article: NewsArticle, claim?: string): boolean {
   const title = (article.title ?? '').toLowerCase()
-  return STRONG_CONTRADICTION_KEYWORDS.some(kw => title.includes(kw))
+  return STRONG_CONTRADICTION_KEYWORDS.some(kw => title.includes(kw)) && hasStrongClaimOverlap(article, claim)
 }
 
 // ── Death / event keyword detection ──────────────────────────────────────────
@@ -796,14 +816,14 @@ export function decideFromEvidence(
   const posSent = sentiment.find(s => /pos/i.test(s.label))?.score ?? 0
 
   // ── News evidence scoring ─────────────────────────────────────────────────
-  const newsScore        = scoreNewsEvidence(news, topics)
+  const newsScore        = scoreNewsEvidence(news, topics, claim)
   const conspiracyPenalty = conspiracyFlag ? -15 : 0
 
   // ══════════════════════════════════════════════════════════════════════════
   // LAYER 0 — STRONG MULTI-SOURCE CONTRADICTION
   // If ≥2 article TITLES contain hard debunking words → REFUTED immediately
   // ══════════════════════════════════════════════════════════════════════════
-  const titleContradictions = news.filter(a => titleHasStrongContradiction(a))
+  const titleContradictions = news.filter(a => titleHasStrongContradiction(a, claim))
   if (titleContradictions.length >= 2) {
     const conf = Math.min(93, 60 + titleContradictions.length * 8 + newsScore.recentCount * 3 + conspiracyPenalty)
     console.log('FINAL DECISION SOURCE: title-contradiction (count=' + titleContradictions.length + ')')
@@ -1179,7 +1199,8 @@ function buildEvidenceFromAPI(
   claims:  FactCheckClaim[],
   news:    NewsArticle[],
   topics:  string[],
-  verdict?: VerdictLabel     // NEW: used to sort by display priority
+  verdict?: VerdictLabel,     // NEW: used to sort by display priority
+  claim?:   string
 ): EvidenceItem[] {
   const items: EvidenceItem[] = []
 
@@ -1198,8 +1219,8 @@ function buildEvidenceFromAPI(
 
   const filteredNews = filterRelevantNews(news, topics)
   for (const a of filteredNews) {
-    // Classify news stance: contradiction keywords → CONTRADICTING, otherwise NEUTRAL
-    const newsStance: EvidenceStance = hasContradictionKeyword(a) ? 'CONTRADICTING' : 'NEUTRAL'
+    // Classify news stance: contradiction keywords + strong claim overlap → CONTRADICTING, otherwise NEUTRAL
+    const newsStance: EvidenceStance = (hasContradictionKeyword(a) && hasStrongClaimOverlap(a, claim)) ? 'CONTRADICTING' : 'NEUTRAL'
     items.push({
       source:  a.source.name,
       title:   a.title,
@@ -1318,7 +1339,7 @@ export function runFactEngine(
   )
 
   // STEP 4+5 — Build evidence with stances (verdict-aware sorting)
-  const evidence_log = buildEvidenceFromAPI(relevantClaims, news, topics, verdict)
+  const evidence_log = buildEvidenceFromAPI(relevantClaims, news, topics, verdict, claim)
 
   // Align credibility_score with verdict via single source of truth
   const credibility_score = computeCredibilityScore(verdict, confidence)
