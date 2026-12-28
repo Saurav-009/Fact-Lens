@@ -19,10 +19,11 @@ import {
 } from '../services/api'
 import {
   loadOrFetchHeadlines, forceRefresh, getCooldownRemaining,
-  getLastFetchedAt, isGNewsKeyConfigured, DAILY_TTL_MS,
-  getNextBatch, resetNewsIndex, NEWS_PAGE_SIZE,
+  getLastFetchedAt, DAILY_TTL_MS,
 } from '../services/newsCache'
 import { runFactEngine } from '../services/factEngine'
+import { computeViralityScore } from '../services/viralityEngine'
+import { geminiReason, countEvidence, applyFinalVerdictRules } from '../services/geminiEngine'
 import type { NewsArticle, FactCheckClaim } from '../services/api'
 import type { VerificationEntry } from '../context/VerifyContext'
 import SharedLayout from '../components/SharedLayout'
@@ -144,8 +145,8 @@ export default function LiveRadar() {
   const [cacheAgeMs,    setCacheAgeMs]    = useState<number>(0)
   const [lastFetchedAt, setLastFetchedAt] = useState<string | null>(null)
 
-  // Pagination
-  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
+  // Pagination (local batch cycling)
+  const [batchIndex, setBatchIndex] = useState(0)
 
   // Filter
   const [sourceFilter, setSourceFilter] = useState('All Sources')
@@ -182,9 +183,8 @@ export default function LiveRadar() {
     }, 1000)
   }, []) // stable — no deps
 
-  // Trending fact-check fallback (when GNews key not configured)
-  const [trending,   setTrending]   = useState<FactCheckClaim[]>([])
-  const [gnewsReady, setGnewsReady] = useState(true)
+  // Trending fact-check fallback (when API returns empty)
+  const [trending, setTrending] = useState<FactCheckClaim[]>([])
 
   // ── On mount: load cache or fetch — runs EXACTLY ONCE ─────────────────────
   useEffect(() => {
@@ -192,19 +192,18 @@ export default function LiveRadar() {
     if (isFetchingRef.current) return
     isFetchingRef.current = true
 
-    const configured = isGNewsKeyConfigured()
-    setGnewsReady(configured)
     setLoadingFeed(true)
 
     loadOrFetchHeadlines()
       .then(({ articles, source, cacheAge }) => {
         if (articles.length > 0) {
           setAllArticles(articles)
+          setBatchIndex(0)
           setDataSource(source)
           setCacheAgeMs(cacheAge ?? 0)
           setLastFetchedAt(getLastFetchedAt())
-        } else if (!configured) {
-          // GNews not configured → fall back to fact-check trending claims
+        } else {
+          // Fallback to fact-check trending claims if no news available
           fetchTrendingIndiaTopics()
             .then(fc => setTrending(fc))
             .catch(() => {})
@@ -225,53 +224,7 @@ export default function LiveRadar() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []) // ← EMPTY [] — load ONCE on mount, never re-run
 
-  // ── Manual refresh ─ cycles through stored articles, fetches only when needed ─
-  const handleUpdateNews = useCallback(async () => {
-    if (isRefreshing) return
-
-    // Step 1: If we have stored articles, show the NEXT batch from cache
-    if (allArticles.length > NEWS_PAGE_SIZE) {
-      const { batch, index, total, wrapped } = getNextBatch(allArticles)
-      setVisibleCount(NEWS_PAGE_SIZE)
-      // Re-order allArticles so next PAGE_SIZE are at top (rotate array)
-      const rotated = index > 0
-        ? [...allArticles.slice(index), ...allArticles.slice(0, index)]
-        : allArticles
-      setAllArticles(rotated)
-      const msg = wrapped
-        ? `↺ Cycled back to start. ${total} articles total.`
-        : `➡ Showing articles ${index + 1}–${Math.min(index + NEWS_PAGE_SIZE, total)} of ${total}.`
-      setRefreshMsg({ ok: true, text: msg })
-      setTimeout(() => setRefreshMsg(null), 4_000)
-      return
-    }
-
-    // Step 2: Not enough cached articles — do a network refresh
-    setIsRefreshing(true)
-    setRefreshMsg(null)
-    const result = await forceRefresh()
-    if (result.ok && result.articles.length > 0) {
-      resetNewsIndex()
-      setAllArticles(result.articles)
-      setDataSource('api')
-      setCacheAgeMs(0)
-      setLastFetchedAt(getLastFetchedAt())
-      setVisibleCount(PAGE_SIZE)
-    }
-    setRefreshMsg({ ok: result.ok, text: result.message })
-    const rem = getCooldownRemaining()
-    setCooldownSecs(rem)
-    if (rem > 0) cooldownTimerFn()
-    setIsRefreshing(false)
-    setTimeout(() => setRefreshMsg(null), 5_000)
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isRefreshing, allArticles, cooldownTimerFn])
-
-
   // ── Derived data via useMemo ───────────────────────────────────────────────
-
-  // Map hotspots derived from articles — auto-updates only when articles change
-  const hotspots = useMemo(() => extractHotspotsFromArticles(allArticles), [allArticles])
 
   const filteredArticles = useMemo(
     () => sourceFilter === 'All Sources'
@@ -279,6 +232,54 @@ export default function LiveRadar() {
       : allArticles.filter(a => a.source.name.toLowerCase().includes(sourceFilter.toLowerCase())),
     [allArticles, sourceFilter]
   )
+
+  const visibleArticles = useMemo(
+    () => filteredArticles.slice(batchIndex, batchIndex + PAGE_SIZE),
+    [filteredArticles, batchIndex]
+  )
+
+  // Map hotspots derived from active 10-article slice — matches feed pins
+  const hotspots = useMemo(() => extractHotspotsFromArticles(visibleArticles), [visibleArticles])
+
+  // ── Force network refresh (respects 2-min cooldown) ────────────────────────
+  const handleForceFetch = useCallback(async () => {
+    if (isRefreshing) return
+    setIsRefreshing(true)
+    setRefreshMsg(null)
+    const result = await forceRefresh()
+    if (result.ok && result.articles.length > 0) {
+      setBatchIndex(0)
+      setAllArticles(result.articles)
+      setDataSource('api')
+      setCacheAgeMs(0)
+      setLastFetchedAt(getLastFetchedAt())
+    }
+    setRefreshMsg({ ok: result.ok, text: result.message })
+    const rem = getCooldownRemaining()
+    setCooldownSecs(rem)
+    if (rem > 0) cooldownTimerFn()
+    setIsRefreshing(false)
+    setTimeout(() => setRefreshMsg(null), 5_000)
+  }, [isRefreshing, cooldownTimerFn])
+
+  // ── Manual refresh ─ cycles local batchIndex, fetches only when ≤ PAGE_SIZE ─
+  const handleUpdateNews = useCallback(async () => {
+    if (isRefreshing) return
+
+    if (filteredArticles.length > PAGE_SIZE) {
+      const nextIndex = batchIndex + PAGE_SIZE >= filteredArticles.length ? 0 : batchIndex + PAGE_SIZE
+      setBatchIndex(nextIndex)
+      const wrapped = nextIndex === 0
+      const msg = wrapped
+        ? `↺ Cycled back to start. ${filteredArticles.length} articles total.`
+        : `➡ Showing articles ${nextIndex + 1}–${Math.min(nextIndex + PAGE_SIZE, filteredArticles.length)} of ${filteredArticles.length}.`
+      setRefreshMsg({ ok: true, text: msg })
+      setTimeout(() => setRefreshMsg(null), 4_000)
+      return
+    }
+
+    await handleForceFetch()
+  }, [isRefreshing, filteredArticles.length, batchIndex, handleForceFetch])
 
   // Dynamic source filter list — only shows sources that actually exist in current data
   const dynamicSources = useMemo(() => {
@@ -297,9 +298,6 @@ export default function LiveRadar() {
     }
   }, [allArticles, dataSource])
 
-  const visibleArticles = filteredArticles.slice(0, visibleCount)
-  const hasMore         = visibleCount < filteredArticles.length
-
   const cards = useMemo(() => visibleArticles.map(a => ({
     headline:    a.title,
     source:      a.source.name,
@@ -309,7 +307,7 @@ export default function LiveRadar() {
     impressions: formatImpressions(computeViralScore(a)),
     ago:         timeAgo(a.publishedAt),
     verdict:     'UNCERTAIN' as keyof typeof VERDICT_STYLE,
-  })), [visibleCount, filteredArticles]) // eslint-disable-line react-hooks/exhaustive-deps
+  })), [visibleArticles])
 
   const fallbackCards = useMemo(() => trending.map((c, i) => {
     const review     = c.claimReview[0]
@@ -343,16 +341,27 @@ export default function LiveRadar() {
       ])
       const claims     = fcRes.claims ?? []
       const structured = runFactEngine(text, claims, newsRes, sentRes, getLastNewsTimeRange())
+      const negativity = (sentRes as { label: string; score: number }[])?.find?.(s => s.label === 'NEGATIVE')?.score ?? 0
+      const virality   = computeViralityScore(text, newsRes.length, claims.length, negativity)
+      const geminiResult   = await geminiReason(text, claims, newsRes, virality, sentRes).catch(() => null)
+      const evidenceCounts = countEvidence(claims, newsRes)
+      const finalResult    = applyFinalVerdictRules(geminiResult, evidenceCounts)
+
+      const finalVerdict    = finalResult?.verdict     ?? structured.verdict
+      const finalConfidence = finalResult?.confidence  ?? structured.credibility_score
+      const finalReasoning  = finalResult?.explanation ?? structured.reasoning
+      const finalKeyFact    = finalResult?.key_fact    ?? structured.key_fact
+
       const entry: VerificationEntry = {
         id:                `vcr-${Date.now()}`,
         claim:             text.length > 200 ? text.slice(0, 200) + '…' : text,
-        verdict:           structured.verdict,
-        confidence:        structured.credibility_score,
-        credibility_score: structured.credibility_score,
-        summary:           structured.reasoning,
-        reasoning:         structured.reasoning,
-        explanation:       structured.reasoning,
-        key_fact:          structured.key_fact,
+        verdict:           finalVerdict,
+        confidence:        finalConfidence,
+        credibility_score: finalConfidence,
+        summary:           finalReasoning,
+        reasoning:         finalReasoning,
+        explanation:       finalReasoning,
+        key_fact:          finalKeyFact,
         claim_type:        structured.claim_type,
         topic:             structured.topic,
         evidence_log:      structured.evidence_log,
@@ -360,9 +369,12 @@ export default function LiveRadar() {
         category:          detectCategory(text),
         source:            sourceName,
         timestamp:         new Date().toISOString(),
+        virality_score:    virality.score,
+        virality_label:    virality.label,
         reality_check:     structured.reality_check,
         evidence_count:    structured.evidence_count,
         news_count:        structured.news_count,
+        news_time_range:   structured.news_time_range,
       }
       setCurrent(entry)
       navigate('/verdict')
@@ -486,22 +498,43 @@ export default function LiveRadar() {
     </div>
   )
 
-  // ── Update News button ─────────────────────────────────────────────────────
+  // ── Update News & Force Fetch buttons ──────────────────────────────────────
+  const canCycleLocally = filteredArticles.length > PAGE_SIZE
+
   const UpdateButton = ({ className = '' }: { className?: string }) => (
     <div className={`flex flex-col items-end gap-1 ${className}`}>
-      <button
-        onClick={handleUpdateNews}
-        disabled={isRefreshing || cooldownSecs > 0 || !gnewsReady}
-        className="flex items-center gap-1.5 text-xs font-bold text-primary border border-primary/30 px-3 py-2 rounded-xl hover:bg-primary/5 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-        title={cooldownSecs > 0 ? `Cooldown: ${formatCooldown(cooldownSecs)}` : 'Fetch latest news from GNews'}
-      >
-        <span className={`material-symbols-outlined text-sm ${isRefreshing ? 'animate-spin' : ''}`}>
-          {isRefreshing ? 'sync' : 'cloud_download'}
-        </span>
-        {isRefreshing ? 'Updating…'
-          : cooldownSecs > 0 ? `Wait ${formatCooldown(cooldownSecs)}`
-          : 'Update News'}
-      </button>
+      <div className="flex items-center gap-1.5">
+        <button
+          onClick={handleUpdateNews}
+          disabled={isRefreshing || (!canCycleLocally && cooldownSecs > 0)}
+          className="flex items-center gap-1.5 text-xs font-bold text-primary border border-primary/30 px-3 py-2 rounded-xl hover:bg-primary/5 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          title={
+            canCycleLocally
+              ? 'Show next 10 cached articles'
+              : cooldownSecs > 0
+                ? `Cooldown: ${formatCooldown(cooldownSecs)}`
+                : 'Fetch latest news'
+          }
+        >
+          <span className={`material-symbols-outlined text-sm ${isRefreshing ? 'animate-spin' : ''}`}>
+            {isRefreshing ? 'sync' : canCycleLocally ? 'autorenew' : 'cloud_download'}
+          </span>
+          {isRefreshing ? 'Updating…'
+            : !canCycleLocally && cooldownSecs > 0 ? `Wait ${formatCooldown(cooldownSecs)}`
+            : 'Update News'}
+        </button>
+        {canCycleLocally && (
+          <button
+            onClick={handleForceFetch}
+            disabled={isRefreshing || cooldownSecs > 0}
+            className="flex items-center gap-1 text-xs font-bold text-on-surface-variant border border-outline-variant/30 px-2.5 py-2 rounded-xl hover:bg-surface-container disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+            title={cooldownSecs > 0 ? `Cooldown: ${formatCooldown(cooldownSecs)}` : 'Force Fetch fresh news from server'}
+          >
+            <span className="material-symbols-outlined text-sm">cloud_download</span>
+            <span className="hidden sm:inline">{cooldownSecs > 0 ? formatCooldown(cooldownSecs) : 'Force Fetch'}</span>
+          </button>
+        )}
+      </div>
       {cooldownSecs > 0 && (
         <span className="text-[9px] text-on-surface-variant">2-min cooldown active</span>
       )}
@@ -519,18 +552,6 @@ export default function LiveRadar() {
         {refreshMsg.ok ? 'check_circle' : 'warning'}
       </span>
       {refreshMsg.text}
-    </div>
-  ) : null
-
-  // ── GNews warning banner ──────────────────────────────────────────────────
-  const GNewsWarning = () => !gnewsReady ? (
-    <div className="mx-4 md:mx-6 my-2 p-3 bg-amber-50 border border-amber-200 rounded-2xl">
-      <p className="text-xs font-bold text-amber-800">⚠ GNews API key not configured</p>
-      <p className="text-[10px] text-amber-700 mt-1">
-        Add <code className="bg-amber-100 px-1 rounded">VITE_GNEWS_API_KEY</code> to your <code>.env</code> file and rebuild.
-        Free key: <a href="https://gnews.io" target="_blank" rel="noopener noreferrer" className="underline">gnews.io</a>.
-        Showing fact-check fallback data below.
-      </p>
     </div>
   ) : null
 
@@ -591,7 +612,6 @@ export default function LiveRadar() {
             </div>
           </div>
 
-          <GNewsWarning />
           <StaleCacheWarning />
           <RefreshBanner />
 
@@ -602,7 +622,7 @@ export default function LiveRadar() {
                 ? allArticles.length
                 : allArticles.filter(a => a.source.name.toLowerCase().includes(p.toLowerCase())).length
               return (
-                <button key={p} onClick={() => { setSourceFilter(p); setVisibleCount(PAGE_SIZE) }}
+                <button key={p} onClick={() => { setSourceFilter(p); setBatchIndex(0) }}
                   className={`px-3 py-1.5 text-[11px] font-bold rounded-full whitespace-nowrap transition-all flex-shrink-0 flex items-center gap-1 ${
                     sourceFilter === p ? 'bg-primary text-white shadow-sm' : 'bg-surface-container-high text-on-surface-variant'
                   }`}
@@ -625,7 +645,7 @@ export default function LiveRadar() {
                 News Feed
                 {filteredArticles.length > 0 && (
                   <span className="ml-2 text-[10px] font-normal text-on-surface-variant">
-                    {Math.min(visibleCount, filteredArticles.length)}/{filteredArticles.length}
+                    {batchIndex + 1}–{Math.min(batchIndex + PAGE_SIZE, filteredArticles.length)}/{filteredArticles.length}
                   </span>
                 )}
               </h2>
@@ -640,7 +660,7 @@ export default function LiveRadar() {
               <div className="text-center py-16 text-on-surface-variant">
                 <span className="material-symbols-outlined text-4xl mb-2 block">wifi_off</span>
                 <p className="text-sm font-semibold">No articles available.</p>
-                <p className="text-xs mt-1">Configure VITE_GNEWS_API_KEY or check your internet.</p>
+                <p className="text-xs mt-1">Try Force Fetch or check your internet connection.</p>
               </div>
             ) : (
               <>
@@ -648,21 +668,6 @@ export default function LiveRadar() {
                   {displayCards.map((card, i) => renderCard(card, i, true))}
                 </div>
 
-                {/* Load More */}
-                {hasMore && (
-                  <button
-                    onClick={() => setVisibleCount(v => v + PAGE_SIZE)}
-                    className="mt-4 w-full py-3 rounded-2xl border border-primary/30 text-sm font-bold text-primary hover:bg-primary/5 transition-colors flex items-center justify-center gap-2"
-                  >
-                    <span className="material-symbols-outlined text-sm">expand_more</span>
-                    Load {Math.min(PAGE_SIZE, filteredArticles.length - visibleCount)} more articles
-                  </button>
-                )}
-                {!hasMore && filteredArticles.length > PAGE_SIZE && (
-                  <p className="text-center text-xs text-on-surface-variant mt-4 py-2">
-                    All {filteredArticles.length} articles loaded
-                  </p>
-                )}
               </>
             )}
           </div>
@@ -695,7 +700,7 @@ export default function LiveRadar() {
                     ? allArticles.length
                     : allArticles.filter(a => a.source.name.toLowerCase().includes(p.toLowerCase())).length
                   return (
-                    <button key={p} onClick={() => { setSourceFilter(p); setVisibleCount(PAGE_SIZE) }}
+                    <button key={p} onClick={() => { setSourceFilter(p); setBatchIndex(0) }}
                       className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all whitespace-nowrap flex items-center gap-1 ${
                         sourceFilter === p ? 'bg-white shadow-sm text-primary' : 'text-on-surface-variant hover:bg-white/50'
                       }`}
@@ -714,7 +719,6 @@ export default function LiveRadar() {
             </div>
           </div>
 
-          <GNewsWarning />
           <StaleCacheWarning />
           <RefreshBanner />
 
@@ -766,7 +770,9 @@ export default function LiveRadar() {
                 <div>
                   <h2 className="text-lg font-bold text-on-surface font-headline">Live News Feed</h2>
                   <p className="text-[10px] text-on-surface-variant mt-0.5 uppercase tracking-widest font-semibold">
-                    {Math.min(visibleCount, filteredArticles.length)}/{filteredArticles.length} articles · ↓ Viral Score
+                    {filteredArticles.length > 0
+                      ? `${batchIndex + 1}–${Math.min(batchIndex + PAGE_SIZE, filteredArticles.length)}/${filteredArticles.length} articles · ↓ Viral Score`
+                      : '0/0 articles · ↓ Viral Score'}
                   </p>
                 </div>
               </div>
@@ -779,7 +785,7 @@ export default function LiveRadar() {
                 <div className="text-center py-16 text-on-surface-variant">
                   <span className="material-symbols-outlined text-5xl mb-3 block">wifi_off</span>
                   <p className="text-sm font-semibold">No articles available.</p>
-                  <p className="text-xs mt-1">Configure VITE_GNEWS_API_KEY in .env</p>
+                  <p className="text-xs mt-1">Try Force Fetch or check your internet connection.</p>
                 </div>
               ) : (
                 <>
@@ -787,24 +793,6 @@ export default function LiveRadar() {
                     {displayCards.map((card, i) => renderCard(card, i, false))}
                   </div>
 
-                  {/* Load More */}
-                  {hasMore && (
-                    <button
-                      onClick={() => setVisibleCount(v => v + PAGE_SIZE)}
-                      className="mt-5 w-full py-3 rounded-2xl border border-primary/30 text-sm font-bold text-primary hover:bg-primary/5 transition-colors flex items-center justify-center gap-2"
-                    >
-                      <span className="material-symbols-outlined text-sm">expand_more</span>
-                      Load {Math.min(PAGE_SIZE, filteredArticles.length - visibleCount)} more
-                      <span className="text-[10px] text-on-surface-variant font-normal">
-                        ({filteredArticles.length - visibleCount} remaining)
-                      </span>
-                    </button>
-                  )}
-                  {!hasMore && filteredArticles.length > PAGE_SIZE && (
-                    <p className="text-center text-xs text-on-surface-variant mt-4 py-3">
-                      ✓ All {filteredArticles.length} articles loaded
-                    </p>
-                  )}
                 </>
               )}
             </div>

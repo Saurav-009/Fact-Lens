@@ -222,26 +222,35 @@ async function cascadingSearch(query, maxPerRange = 10, maxTotal = 20) {
   return { articles: finalArticles, timeRangeUsed, freshCount }
 }
 
-// ─── Broad headline fetch for Live Radar (no time-range cascade) ──────────────
+// ─── Broad headline fetch for Live Radar (5 parallel GNews queries, max 50) ───
+
+const HEADLINE_QUERIES = [
+  'india politics OR government OR parliament',
+  'india economy OR market OR business OR RBI',
+  'india technology OR AI OR science OR ISRO',
+  'india health OR medicine OR climate',
+  'india breaking OR crime OR viral OR election',
+]
 
 async function fetchHeadlines() {
-  const QUERY = 'india OR politics OR economy OR health OR technology OR breaking'
-  const now   = Date.now()
-  const from  = now - 2 * MS.d   // last 48h for headlines
+  const now  = Date.now()
+  const from = now - 7 * MS.d   // last 7 days for headlines
 
-  log('Fetching headlines (last 48h)')
+  log(`Fetching headlines across ${HEADLINE_QUERIES.length} parallel queries (last 7d)`)
 
-  const gnewsRaw      = await gnewsForRange(QUERY, from, 20)
-  const gnewsArticles = gnewsRaw.map(a => normaliseGNews(a, '48h'))
+  const gnewsResults = await Promise.all(
+    HEADLINE_QUERIES.map(q => gnewsForRange(q, from, 10))
+  )
+  const gnewsArticles = gnewsResults.flatMap(raw => raw.map(a => normaliseGNews(a, '7d')))
 
   let newsApiArticles = []
-  if (gnewsRaw.length < 5) {
-    const newsApiRaw = await newsApiForRange(QUERY, from, 20)
-    newsApiArticles  = newsApiRaw.map(a => normaliseNewsAPI(a, '48h'))
+  if (gnewsArticles.length < 10) {
+    const newsApiRaw = await newsApiForRange(HEADLINE_QUERIES[0], from, 20)
+    newsApiArticles  = newsApiRaw.map(a => normaliseNewsAPI(a, '7d'))
   }
 
-  const merged = dedup(sortByDate([...gnewsArticles, ...newsApiArticles])).slice(0, 20)
-  log(`Headlines: ${merged.length} articles`)
+  const merged = dedup(sortByDate([...gnewsArticles, ...newsApiArticles])).slice(0, 50)
+  log(`Headlines: ${merged.length} unique articles (from ${gnewsArticles.length} GNews + ${newsApiArticles.length} NewsAPI)`)
   return merged
 }
 
@@ -303,13 +312,19 @@ exports.handler = async (event) => {
   }
 
   // ── MODE 2: Live Radar headlines ──────────────────────────────────────────
-  if (headlineCache && (now - headlineLastFetch) < HEADLINE_TTL_MS) {
+  const forceBypass = event.queryStringParameters && event.queryStringParameters.force === '1'
+
+  if (!forceBypass && headlineCache && (now - headlineLastFetch) < HEADLINE_TTL_MS) {
     log(`Headline cache hit (${Math.round((now - headlineLastFetch) / 3_600_000 * 10) / 10}h old)`)
     return {
       statusCode: 200,
       headers: CORS_HEADERS,
       body: JSON.stringify(headlineCache),
     }
+  }
+
+  if (forceBypass) {
+    log('force=1 received — bypassing server headlineCache')
   }
 
   if (headlineIsFetching) {
@@ -335,7 +350,7 @@ exports.handler = async (event) => {
   headlineIsFetching = true
   try {
     const articles    = await fetchHeadlines()
-    headlineCache     = { articles, timeRangeUsed: '48h' }
+    headlineCache     = { articles, timeRangeUsed: '7d' }
     headlineLastFetch = now
     return {
       statusCode: 200,

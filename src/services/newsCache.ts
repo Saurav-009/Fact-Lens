@@ -48,35 +48,6 @@ export function resetFetchLocks(): void {
   console.info('[newsCache] Fetch locks reset — fresh fetch allowed')
 }
 
-// ─── News-index for local pagination (Update News button) ────────────────────
-// Stores the current page position so repeated button presses show new articles.
-let _newsIndex = 0
-let _totalStored = 0
-export const NEWS_PAGE_SIZE = 10
-
-/** Returns the next page of articles from cache, cycling through all stored articles */
-export function getNextBatch(allArticles: import('./api').NewsArticle[]): {
-  batch: import('./api').NewsArticle[]
-  index: number
-  total: number
-  wrapped: boolean
-} {
-  _totalStored = allArticles.length
-  const batch   = allArticles.slice(_newsIndex, _newsIndex + NEWS_PAGE_SIZE)
-  const wrapped = batch.length === 0  // reached end
-  if (wrapped || _newsIndex + NEWS_PAGE_SIZE >= _totalStored) {
-    _newsIndex = 0  // reset to top
-  } else {
-    _newsIndex += NEWS_PAGE_SIZE
-  }
-  return { batch: wrapped ? allArticles.slice(0, NEWS_PAGE_SIZE) : batch, index: _newsIndex, total: _totalStored, wrapped }
-}
-
-/** Reset the news index (call after a fresh fetch) */
-export function resetNewsIndex(): void {
-  _newsIndex = 0
-}
-
 // ─── Data quality helpers ─────────────────────────────────────────────────────
 
 /** Remove articles with duplicate titles (keeps first occurrence) */
@@ -124,17 +95,17 @@ function readCache(): { articles: NewsArticle[]; ts: number } | null {
   }
 }
 
-function writeCache(articles: NewsArticle[]): void {
+function writeCache(articles: NewsArticle[]): NewsArticle[] {
+  // Deduplicate + filter to last 30 days before saving
+  const clean = filterRecentArticles(deduplicateArticles(articles))
   try {
-    // Deduplicate + filter to last 30 days before saving
-    const clean = filterRecentArticles(deduplicateArticles(articles))
     localStorage.setItem(LS_DATA_KEY, JSON.stringify(clean))
     localStorage.setItem(LS_TS_KEY, String(Date.now()))
-    resetNewsIndex()  // reset pagination after fresh data
     console.info(`[newsCache] Saved ${clean.length} articles (${articles.length} raw → ${clean.length} clean)`)
   } catch (e) {
     console.warn('[newsCache] localStorage write failed (quota?):', e)
   }
+  return clean
 }
 
 export function isCacheFresh(): boolean {
@@ -189,14 +160,15 @@ export function isGNewsKeyConfigured(): boolean {
 
 // ─── Core: call the Netlify function ─────────────────────────────────────────
 
-async function fetchFromFunction(): Promise<NewsArticle[]> {
-  console.info('[newsCache] Calling /.netlify/functions/getNews …')
+async function fetchFromFunction(force = false): Promise<NewsArticle[]> {
+  const endpoint = force ? `${GETNEWS_ENDPOINT}?force=1` : GETNEWS_ENDPOINT
+  console.info(`[newsCache] Calling ${endpoint} …`)
 
   const ctrl = new AbortController()
   const tid  = setTimeout(() => ctrl.abort(), 15_000)  // 15s timeout
 
   try {
-    const res = await fetch(GETNEWS_ENDPOINT, {
+    const res = await fetch(endpoint, {
       method: 'GET',
       headers: { 'Accept': 'application/json' },
       signal: ctrl.signal,
@@ -252,9 +224,9 @@ export interface LoadResult {
  *   2. _inFlightPromise   — concurrent callers share the same fetch
  *   3. _isFetching        — hard lock, blocks StrictMode double-invoke
  */
-export async function loadOrFetchHeadlines(): Promise<LoadResult> {
+export async function loadOrFetchHeadlines(force = false): Promise<LoadResult> {
   // ── Layer 1: Fresh localStorage cache — no network call ────────────────────
-  if (isCacheFresh()) {
+  if (!force && isCacheFresh()) {
     const cached = readCache()!
     const age    = Date.now() - cached.ts
     return { articles: cached.articles, source: 'cache', cacheAge: age }
@@ -266,7 +238,7 @@ export async function loadOrFetchHeadlines(): Promise<LoadResult> {
     const articles = await _inFlightPromise
     const cached   = readCache()
     return {
-      articles,
+      articles: cached?.articles ?? articles,
       source:   articles.length > 0 ? 'api' : 'empty',
       cacheAge: cached ? Date.now() - cached.ts : 0,
     }
@@ -283,14 +255,14 @@ export async function loadOrFetchHeadlines(): Promise<LoadResult> {
 
   // ── Fetch from Netlify function ─────────────────────────────────────────────
   _isFetching      = true
-  _inFlightPromise = fetchFromFunction()
+  _inFlightPromise = fetchFromFunction(force)
 
   try {
     const articles = await _inFlightPromise
 
     if (articles.length > 0) {
-      writeCache(articles)
-      return { articles, source: 'api', cacheAge: 0 }
+      const clean = writeCache(articles)
+      return { articles: clean, source: 'api', cacheAge: 0 }
     }
 
     // Function returned empty — serve stale cache if available
@@ -344,7 +316,7 @@ export async function forceRefresh(): Promise<{
   console.info('[newsCache] forceRefresh — fetching NEW data from API…')
   console.info('[newsCache] Device:', navigator.userAgent.slice(0, 80))
 
-  const result = await loadOrFetchHeadlines()
+  const result = await loadOrFetchHeadlines(true)
 
   console.info(`[newsCache] forceRefresh result — source=${result.source}, articles=${result.articles.length}`)
 
