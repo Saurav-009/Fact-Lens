@@ -12,7 +12,8 @@ const CORS_HEADERS = {
   'Content-Type':                 'application/json',
 }
 
-const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent'
+const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models'
+const GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash']
 const MAX_PROMPT_LENGTH = 16_000
 
 export const handler = async (event) => {
@@ -59,32 +60,59 @@ export const handler = async (event) => {
 
   const cleanPrompt = prompt.slice(0, MAX_PROMPT_LENGTH)
 
-  try {
-    const res = await fetch(`${GEMINI_URL}?key=${apiKey}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: cleanPrompt }] }],
-        generationConfig: {
-          temperature:      0.1,
-          topP:             0.8,
-          maxOutputTokens:  1024,
-          responseMimeType: 'application/json',
-        },
-      }),
-    })
+  const payload = JSON.stringify({
+    contents: [{ parts: [{ text: cleanPrompt }] }],
+    generationConfig: {
+      temperature:      0.1,
+      topP:             0.8,
+      maxOutputTokens:  1024,
+      responseMimeType: 'application/json',
+    },
+  })
 
-    const text = await res.text()
-    return {
-      statusCode: res.status,
-      headers: CORS_HEADERS,
-      body: text,
+  let lastStatus = 502
+  let lastBody   = JSON.stringify({ error: 'Upstream Gemini request failed' })
+
+  for (const model of GEMINI_MODELS) {
+    try {
+      const res = await fetch(`${GEMINI_BASE}/${model}:generateContent?key=${apiKey}`, {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body:    payload,
+      })
+
+      const text = await res.text()
+      if (res.status === 200) {
+        return {
+          statusCode: 200,
+          headers:    { ...CORS_HEADERS, 'X-FactLens-Model': model },
+          body:       text,
+        }
+      }
+
+      lastStatus = res.status
+      lastBody   = text
+
+      if (res.status === 503 || res.status === 429) {
+        console.warn(`[verify] ${model} returned HTTP ${res.status} — trying next model`)
+        continue
+      }
+
+      return {
+        statusCode: res.status,
+        headers:    CORS_HEADERS,
+        body:       text,
+      }
+    } catch (err) {
+      lastStatus = 502
+      lastBody   = JSON.stringify({ error: err instanceof Error ? err.message : 'Upstream Gemini request failed' })
+      console.warn(`[verify] ${model} network error — trying next model:`, lastBody)
     }
-  } catch (err) {
-    return {
-      statusCode: 502,
-      headers: CORS_HEADERS,
-      body: JSON.stringify({ error: err instanceof Error ? err.message : 'Upstream Gemini request failed' }),
-    }
+  }
+
+  return {
+    statusCode: lastStatus,
+    headers:    CORS_HEADERS,
+    body:       lastBody,
   }
 }
