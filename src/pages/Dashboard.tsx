@@ -14,8 +14,9 @@ import type { VerificationEntry } from '../context/VerifyContext'
 import type { FactCheckClaim } from '../services/api'
 import SharedLayout from '../components/SharedLayout'
 
-// ─── In-memory result cache (DNR — Do Not Repeat) ─────────────────────────────
-const claimCache = new Map<string, VerificationEntry>()
+// ─── In-memory result cache (DNR — Do Not Repeat, 30-min TTL) ─────────────────
+const CLAIM_CACHE_TTL_MS = 30 * 60 * 1000
+const claimCache = new Map<string, { entry: VerificationEntry; ts: number }>()
 
 // Simple in-memory cache for OCR to avoid re-processing same file
 const ocrCache = new Map<string, string>()
@@ -327,14 +328,16 @@ export default function Dashboard() {
     setTrendLoad(true)
     fetchTrendingIndiaTopics()
       .then(tc => {
-        // Filter to last 30 days and deduplicate
+        // Filter to last 30 days and deduplicate (never fall back to stale >30d claims)
         const now = new Date()
         const seen = new Set<string>()
         const filtered = tc
           .filter(c => {
             const reviewDate = c.claimReview[0]?.reviewDate
-            if (!reviewDate) return true // keep if no date
-            const diffDays = (now.getTime() - new Date(reviewDate).getTime()) / (1000 * 60 * 60 * 24)
+            if (!reviewDate) return true // undated claims allowed, sorted to bottom
+            const parsed = new Date(reviewDate).getTime()
+            if (isNaN(parsed)) return false
+            const diffDays = (now.getTime() - parsed) / (1000 * 60 * 60 * 24)
             return diffDays <= 30
           })
           .filter(c => {
@@ -344,11 +347,13 @@ export default function Dashboard() {
             return true
           })
           .sort((a, b) => {
-            const da = a.claimReview[0]?.reviewDate ?? ''
-            const db = b.claimReview[0]?.reviewDate ?? ''
-            return new Date(db).getTime() - new Date(da).getTime()
+            const da = a.claimReview[0]?.reviewDate
+            const db = b.claimReview[0]?.reviewDate
+            const ta = da ? new Date(da).getTime() || 0 : 0
+            const tb = db ? new Date(db).getTime() || 0 : 0
+            return tb - ta
           })
-        setTrending(filtered.length > 0 ? filtered : tc) // fallback to all if none pass filter
+        setTrending(filtered)
       })
       .finally(() => setTrendLoad(false))
   }, [])
@@ -418,15 +423,17 @@ export default function Dashboard() {
       }
     }
 
-    // ── Check claim cache first (DNR) ────────────────────────────
+    // ── Check claim cache first (DNR, 30-min TTL) ──────────────────
     const cacheKey = text.toLowerCase().slice(0, 200)
-    if (claimCache.has(cacheKey)) {
-      const cached = claimCache.get(cacheKey)!
-      // Refresh timestamp so it appears as a new verification
-      const refreshed = { ...cached, id: `vcr-${Date.now()}`, timestamp: new Date().toISOString() }
-      setCurrent(refreshed)
-      navigate('/verdict')
-      return
+    const cachedItem = claimCache.get(cacheKey)
+    if (cachedItem) {
+      if (Date.now() - cachedItem.ts <= CLAIM_CACHE_TTL_MS) {
+        const refreshed = { ...cachedItem.entry, id: `vcr-${Date.now()}`, timestamp: new Date().toISOString() }
+        setCurrent(refreshed)
+        navigate('/verdict')
+        return
+      }
+      claimCache.delete(cacheKey)
     }
 
     // ── Create abort controller for this scan ────────────────────
@@ -482,20 +489,25 @@ export default function Dashboard() {
       const evidenceCounts = countEvidence(claims, newsRes)
       const finalResult    = applyFinalVerdictRules(geminiResult, evidenceCounts)
 
-      const finalVerdict    = finalResult?.verdict    ?? structured.verdict
-      const finalConfidence = finalResult?.confidence ?? structured.credibility_score
-      const finalReasoning  = finalResult?.explanation ?? structured.reasoning
-      const finalKeyFact    = finalResult?.key_fact    ?? structured.key_fact
+      const finalVerdict     = finalResult?.verdict     ?? structured.verdict
+      const finalConfidence  = finalResult?.confidence  ?? structured.credibility_score
+      const finalCredibility = finalVerdict === 'REFUTED'
+        ? Math.max(5, 100 - finalConfidence)
+        : finalVerdict === 'UNCERTAIN'
+          ? Math.min(finalConfidence, 50)
+          : finalConfidence
+      const finalReasoning   = finalResult?.explanation ?? structured.reasoning
+      const finalKeyFact     = finalResult?.key_fact    ?? structured.key_fact
 
       // Debug log
-      console.log(`[Dashboard] support=${evidenceCounts.support_count} contradict=${evidenceCounts.contradict_count} is_common_fact=${geminiResult?.is_common_fact ?? false} finalVerdict=${finalVerdict} confidence=${finalConfidence}`)
+      console.log(`[Dashboard] support=${evidenceCounts.support_count} contradict=${evidenceCounts.contradict_count} is_common_fact=${geminiResult?.is_common_fact ?? false} finalVerdict=${finalVerdict} confidence=${finalConfidence} credibility=${finalCredibility}`)
 
       const entry: VerificationEntry = {
         id: `vcr-${Date.now()}`,
         claim: text.length > 200 ? text.slice(0, 200) + '\u2026' : text,
         verdict:           finalVerdict,
         confidence:        finalConfidence,
-        credibility_score: finalConfidence,
+        credibility_score: finalCredibility,
         summary:           finalReasoning,
         reasoning:         finalReasoning,
         explanation:       finalReasoning,
@@ -521,7 +533,7 @@ export default function Dashboard() {
       }
 
       // ── Cache result ─────────────────────────────────────────────
-      claimCache.set(cacheKey, entry)
+      claimCache.set(cacheKey, { entry, ts: Date.now() })
 
       setCurrent(entry)
       navigate('/verdict')

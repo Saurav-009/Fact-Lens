@@ -347,17 +347,22 @@ export default function LiveRadar() {
       const evidenceCounts = countEvidence(claims, newsRes)
       const finalResult    = applyFinalVerdictRules(geminiResult, evidenceCounts)
 
-      const finalVerdict    = finalResult?.verdict     ?? structured.verdict
-      const finalConfidence = finalResult?.confidence  ?? structured.credibility_score
-      const finalReasoning  = finalResult?.explanation ?? structured.reasoning
-      const finalKeyFact    = finalResult?.key_fact    ?? structured.key_fact
+      const finalVerdict     = finalResult?.verdict     ?? structured.verdict
+      const finalConfidence  = finalResult?.confidence  ?? structured.credibility_score
+      const finalCredibility = finalVerdict === 'REFUTED'
+        ? Math.max(5, 100 - finalConfidence)
+        : finalVerdict === 'UNCERTAIN'
+          ? Math.min(finalConfidence, 50)
+          : finalConfidence
+      const finalReasoning   = finalResult?.explanation ?? structured.reasoning
+      const finalKeyFact     = finalResult?.key_fact    ?? structured.key_fact
 
       const entry: VerificationEntry = {
         id:                `vcr-${Date.now()}`,
         claim:             text.length > 200 ? text.slice(0, 200) + '…' : text,
         verdict:           finalVerdict,
         confidence:        finalConfidence,
-        credibility_score: finalConfidence,
+        credibility_score: finalCredibility,
         summary:           finalReasoning,
         reasoning:         finalReasoning,
         explanation:       finalReasoning,

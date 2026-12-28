@@ -112,11 +112,10 @@ export function applyFinalVerdictRules(
   console.log(`[Gemini] is_common_fact=${gemini.is_common_fact} type=${gemini.type} verdict=${verdict} confidence=${confidence}`)
   console.log(`[Final]  support=${support_count} contradict=${contradict_count}`)
 
-  // Rule 1: Common fact + confident → SUPPORTED regardless of news absence
+  // Rule 1: Common fact + confident → respect Gemini's verdict (Supported OR Refuted)
   if (gemini.is_common_fact && confidence > 70) {
-    verdict    = 'SUPPORTED'
     confidence = Math.max(confidence, 82)
-    console.log('[Final] Rule 1: is_common_fact + confidence > 70 → SUPPORTED')
+    console.log(`[Final] Rule 1: is_common_fact + confidence > 70 → keeping Gemini verdict=${verdict}`)
   }
   // Rule 2: Multiple direct contradictions, zero support → REFUTED
   else if (contradict_count >= 2 && support_count === 0) {
@@ -212,27 +211,35 @@ Classify as:
   - "unknown": Cannot be determined
 
 STEP 2 — DETECT is_common_fact:
-Set is_common_fact=true if:
-  - Widely known, stable truth (e.g., "Delhi is capital of India", "Modi is PM since 2014")
-  - Established scientific or historical fact
-  - Something most educated adults would recognize as true
+Set is_common_fact=true if the claim is about:
+  - Established general knowledge or geography (e.g., "Delhi is capital of India")
+  - Historical facts, dates, or past/current office holders (e.g., "Narendra Modi became PM in 2014", "Narendra Modi became PM in 2016")
+  - Well-known legal or constitutional rules (e.g., citizenship requirements for elections)
+Set is_common_fact=true REGARDLESS of whether the claim itself is Supported OR Refuted.
 
 Set is_common_fact=false for:
   - Recent news events, statistical claims, or obscure/niche facts
 
-STEP 3 — ANALYZE EVIDENCE:
+STEP 3 — TEMPORAL, HISTORICAL & CONSTITUTIONAL CHECKS:
+  - Always evaluate claimed_year and all specific dates, office holders, and legal/constitutional impossibilities.
+  - If a claim states a wrong historical date or year (e.g. "Narendra Modi became PM in 2016" when he took office in May 2014), verdict MUST be "Refuted" with is_common_fact=true.
+  - If a claim asserts a legal or constitutional impossibility (e.g. "Donald Trump is gonna run for Indian election" when non-citizens cannot contest Indian elections), verdict MUST be "Refuted" with is_common_fact=true.
+  - Distinguish current office holders from past office holders.
+
+STEP 4 — ANALYZE EVIDENCE:
 From news_data and factcheck_data:
-  - ONLY count DIRECT contradictions (article/rating explicitly disproves claim)
-  - Ignore: unrelated news, opinion pieces, tangential mentions
+  - ONLY count DIRECT contradictions or confirmations (article/rating explicitly disproves or confirms the exact claim)
+  - Ignore: unrelated news, opinion pieces, tangential mentions of the same person
   - A "false" or "fake" rating from a fact-checker = strong contradiction
 
-STEP 4 — VERDICT RULES (follow strictly):
+STEP 5 — VERDICT, CONFIDENCE & KEY FACT RULES (follow strictly):
 🚨 CRITICAL:
   1. is_common_fact=true + you know it's true → verdict="Supported", confidence≥80
-  2. REFUTED only when STRONG direct evidence contradicts the claim
-  3. Weak/missing evidence ≠ false → use "Uncertain"
-  4. "No news found" is NOT proof of falsity → "Uncertain", never "Refuted"
-  5. For stable facts (capitals, PM, geography): USE your pre-trained knowledge
+  2. is_common_fact=true + you know it's false (wrong date, wrong office holder, constitutional impossibility) → verdict="Refuted", confidence≥80
+  3. For non-common-fact claims: REFUTED only when STRONG direct evidence contradicts the claim
+  4. Weak/missing evidence ≠ false → use "Uncertain" ("No news found" is NOT proof of falsity)
+  5. confidence (0–100) is how certain you are in your VERDICT (whether Supported, Refuted, or Uncertain) — NOT the claim's truthiness.
+  6. key_fact MUST directly answer the exact claim submitted (e.g. stating the correct appointment year or constitutional rule). NEVER copy an unrelated snippet from a retrieved article.
 
 For "general" intent claims about ongoing states (e.g., "Modi is PM"):
   - These are about current/permanent facts, NOT one-time events
@@ -242,17 +249,19 @@ For "general" intent claims about ongoing states (e.g., "Modi is PM"):
 EXAMPLES:
   ✅ "Narendra Modi is PM of India" → type="fact", is_common_fact=true, verdict="Supported", confidence=95
   ✅ "Delhi is capital of India" → type="fact", is_common_fact=true, verdict="Supported", confidence=98
+  ❌ "Narendra Modi became PM in 2016" → type="fact", is_common_fact=true, verdict="Refuted", confidence=95, key_fact="Narendra Modi first became Prime Minister of India on 26 May 2014, not 2016."
+  ❌ "Donald Trump is gonna run for Indian election" → type="fact", is_common_fact=true, verdict="Refuted", confidence=95, key_fact="Under the Constitution of India and Representation of the People Act, only Indian citizens can contest Indian elections."
   ❌ Claim with 2+ fact-checkers rating false → verdict="Refuted"
-  ⚠ Obscure claim, no evidence found → verdict="Uncertain"
+  ⚠ Obscure recent claim, no evidence found → verdict="Uncertain"
 
 Respond with ONLY valid JSON (no markdown, no text outside):
 {
   "type": "fact" | "news" | "unknown",
   "is_common_fact": true | false,
   "verdict": "Supported" | "Refuted" | "Uncertain" | "Misleading",
-  "confidence": <integer 0-100>,
+  "confidence": <integer 0-100 representing certainty in the verdict>,
   "reason": "<2-3 sentences. If is_common_fact, state the well-known fact. If news, cite publisher + age_label>",
-  "key_fact": "<Single most important confirmed or corrected fact>"
+  "key_fact": "<Single most important confirmed or corrected fact that DIRECTLY answers the submitted claim>"
 }`
 }
 

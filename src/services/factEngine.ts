@@ -1302,8 +1302,12 @@ export function runFactEngine(
   // STEP 4+5 — Build evidence with stances (verdict-aware sorting)
   const evidence_log = buildEvidenceFromAPI(relevantClaims, news, topics, verdict)
 
-  // Confidence IS the credibility score for the API path
-  const credibility_score = confidence
+  // Align credibility_score with verdict for the API fallback path
+  const credibility_score = verdict === 'REFUTED'
+    ? Math.max(5, 100 - confidence)
+    : verdict === 'UNCERTAIN'
+      ? Math.min(confidence, 50)
+      : confidence
 
   // STEP 6 — Key Fact (auto-correct or best available)
   const topContradicting = evidence_log.find(e => e.stance === 'CONTRADICTING')

@@ -71,7 +71,13 @@ export default function Verdict() {
   const sentMetrics = getSentimentMetrics(current.sentiment)
   const hasSentiment = current.sentiment.length > 0
   const hasClaims    = current.claims.length > 0
-  const score        = current.credibility_score ?? current.confidence
+  const score = current.credibility_score ?? (
+    current.verdict === 'REFUTED'
+      ? Math.max(5, 100 - current.confidence)
+      : current.verdict === 'UNCERTAIN'
+        ? Math.min(current.confidence, 50)
+        : current.confidence
+  )
   const claimTypeCfg = CLAIM_TYPE_CONFIG[current.claim_type ?? 'FACTUAL']
 
   // evidence_log or fallback
@@ -222,7 +228,14 @@ export default function Verdict() {
                   </div>
                   <div className="space-y-2">
                     <div className="flex justify-between items-end">
-                      <span className="font-headline font-bold text-on-surface">Credibility Score</span>
+                      <div>
+                        <span className="font-headline font-bold text-on-surface">Credibility Score</span>
+                        {current.confidence != null && (
+                          <span className="ml-2 text-[11px] font-semibold text-on-surface-variant">
+                            (AI Confidence: {current.confidence}%)
+                          </span>
+                        )}
+                      </div>
                       <span className="text-3xl font-black text-primary">{score}%</span>
                     </div>
                     <div className="h-3 w-full bg-surface-container-high rounded-full overflow-hidden">
