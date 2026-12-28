@@ -12,7 +12,7 @@
  *   fetch('/.netlify/functions/news?q=Modi+India')
  */
 
-const https = require('https')
+import https from 'https'
 
 /**
  * Make a simple HTTPS GET request and return the response body as a string.
@@ -29,7 +29,7 @@ function httpsGet(url) {
   })
 }
 
-exports.handler = async (event) => {
+export const handler = async (event) => {
   const CORS_HEADERS = {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': 'Content-Type',
