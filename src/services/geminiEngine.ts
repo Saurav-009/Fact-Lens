@@ -11,7 +11,7 @@
  */
 
 import type { FactCheckClaim, NewsArticle, SentimentScore, VerdictLabel } from './api'
-import { classifyClaimIntent, extractClaimedYear } from './factEngine'
+import { classifyClaimIntent, extractClaimedYear, type EvidenceItem, type EvidenceStance } from './factEngine'
 import type { ViralityResult } from './viralityEngine'
 
 const VERIFY_ENDPOINT = '/.netlify/functions/verify'
@@ -19,6 +19,11 @@ const VERIFY_ENDPOINT = '/.netlify/functions/verify'
 // ── Public types ──────────────────────────────────────────────────────────────
 
 export type GeminiSentimentLabel = 'Neutral' | 'Alarmist' | 'Misleading' | 'Positive' | 'Negative'
+
+export interface ArticleStanceItem {
+  index:  number
+  stance: EvidenceStance
+}
 
 export interface GeminiVerdict {
   verdict:            VerdictLabel
@@ -31,7 +36,44 @@ export interface GeminiVerdict {
   source:             'gemini'
   sensationalism_score?: number     // 0–10 (0 = neutral/factual, 10 = extreme clickbait)
   sentiment_label?:   GeminiSentimentLabel
+  article_stances:    ArticleStanceItem[]
   grounding_sources?: Array<{ title: string; url: string }>
+}
+
+/** Override heuristic evidence stances with Gemini's semantic stance classification by index */
+export function applyGeminiArticleStances(
+  evidenceLog:    EvidenceItem[],
+  articleStances?: ArticleStanceItem[],
+  verdict?:       VerdictLabel
+): EvidenceItem[] {
+  if (!evidenceLog.length || !articleStances?.length) return evidenceLog
+
+  const stanceByIndex = new Map<number, EvidenceStance>()
+  for (const item of articleStances) {
+    if (
+      Number.isInteger(item.index) &&
+      item.index >= 0 &&
+      item.index < evidenceLog.length &&
+      (item.stance === 'SUPPORTING' || item.stance === 'CONTRADICTING' || item.stance === 'NEUTRAL')
+    ) {
+      stanceByIndex.set(item.index, item.stance)
+    }
+  }
+
+  if (stanceByIndex.size === 0) return evidenceLog
+
+  const updated = evidenceLog.map((item, idx) => {
+    const geminiStance = stanceByIndex.get(idx)
+    return geminiStance ? { ...item, stance: geminiStance } : item
+  })
+
+  const priorityOrder = (s: EvidenceStance): number => {
+    if (verdict === 'REFUTED')   return s === 'CONTRADICTING' ? 0 : s === 'NEUTRAL' ? 1 : 2
+    if (verdict === 'SUPPORTED') return s === 'SUPPORTING'    ? 0 : s === 'NEUTRAL' ? 1 : 2
+    return s === 'NEUTRAL' ? 0 : s === 'SUPPORTING' ? 1 : 2
+  }
+
+  return [...updated].sort((a, b) => priorityOrder(a.stance) - priorityOrder(b.stance))
 }
 
 /** Convert Gemini sensationalism_score (0–10) + sentiment_label into SentimentScore[] for UI */
@@ -171,9 +213,10 @@ export function applyFinalVerdictRules(
 
 // ── Build structured JSON input for Gemini ────────────────────────────────────
 function buildStructuredInput(
-  claim:  string,
-  claims: FactCheckClaim[],
-  news:   NewsArticle[]
+  claim:       string,
+  claims:      FactCheckClaim[],
+  news:        NewsArticle[],
+  evidenceLog?: EvidenceItem[]
 ): string {
   const recentNews = news.slice(0, 8).map(a => ({
     source:      a.source.name,
@@ -193,31 +236,45 @@ function buildStructuredInput(
     }))
   )
 
+  const evidenceItems = (evidenceLog && evidenceLog.length > 0)
+    ? evidenceLog.map((e, index) => ({
+        index,
+        source:  e.source,
+        title:   e.title.slice(0, 140),
+        snippet: (e.insight ?? e.summary ?? '').slice(0, 180),
+      }))
+    : [
+        ...factChecks.map(f => ({ source: f.publisher, title: f.claim, snippet: `Rated: ${f.rating}` })),
+        ...recentNews.map(n => ({ source: n.source, title: n.title, snippet: n.description })),
+      ].slice(0, 6).map((e, index) => ({ index, ...e }))
+
   const intent      = classifyClaimIntent(claim)
   const claimedYear = intent === 'time-specific' ? extractClaimedYear(claim) : null
 
   return JSON.stringify({
     claim,
-    claim_intent: intent,
-    claimed_year: claimedYear,
-    news_data:    recentNews,
+    claim_intent:   intent,
+    claimed_year:   claimedYear,
+    evidence_items: evidenceItems,
+    news_data:      recentNews,
     factcheck_data: factChecks,
   }, null, 2)
 }
 
 // ── Build the Gemini prompt ───────────────────────────────────────────────────
 function buildPrompt(
-  claim:     string,
-  claims:    FactCheckClaim[],
-  news:      NewsArticle[],
-  virality:  ViralityResult,
-  sentiment: SentimentScore[]
+  claim:       string,
+  claims:      FactCheckClaim[],
+  news:        NewsArticle[],
+  virality:    ViralityResult,
+  sentiment:   SentimentScore[],
+  evidenceLog?: EvidenceItem[]
 ): string {
   const sentText = sentiment.length
     ? `${sentiment.sort((a, b) => b.score - a.score)[0].label} (${Math.round(sentiment[0].score * 100)}%)`
     : 'Not available'
 
-  const structuredInput = buildStructuredInput(claim, claims, news)
+  const structuredInput = buildStructuredInput(claim, claims, news, evidenceLog)
 
   const currentDate = new Date().toISOString().slice(0, 10)
 
@@ -254,11 +311,15 @@ STEP 3 — TEMPORAL, HISTORICAL & CONSTITUTIONAL CHECKS:
   - If a claim asserts a legal or constitutional impossibility (e.g. "Donald Trump is gonna run for Indian election" when non-citizens cannot contest Indian elections), verdict MUST be "Refuted" with is_common_fact=true.
   - Distinguish current office holders from past office holders.
 
-STEP 4 — ANALYZE EVIDENCE:
-From news_data and factcheck_data:
+STEP 4 — ANALYZE EVIDENCE & CLASSIFY ARTICLE STANCES:
+From news_data, factcheck_data, and evidence_items (numbered 0, 1, 2, ...):
   - ONLY count DIRECT contradictions or confirmations (article/rating explicitly disproves or confirms the exact claim)
   - Ignore: unrelated news, opinion pieces, tangential mentions of the same person
   - A "false" or "fake" rating from a fact-checker = strong contradiction
+  - For EACH item in evidence_items, classify its stance in "article_stances":
+    - "CONTRADICTING": its title/snippet refutes, debunks, denies, or states the opposite of the claim
+    - "SUPPORTING": its title/snippet confirms the claim
+    - "NEUTRAL": it is unrelated, merely mentions the topic, or gives no clear stance on the claim
 
 STEP 5 — VERDICT, CONFIDENCE & KEY FACT RULES (follow strictly):
 🚨 CRITICAL:
@@ -290,6 +351,7 @@ Respond with ONLY valid JSON (no markdown, no text outside):
   "confidence": <integer 0-100 representing certainty in the verdict>,
   "sensationalism_score": <integer 0-10 where 0 is neutral/factual tone and 10 is extreme sensationalism/clickbait>,
   "sentiment_label": "Neutral" | "Alarmist" | "Misleading" | "Positive" | "Negative",
+  "article_stances": [{ "index": 0, "stance": "SUPPORTING" | "CONTRADICTING" | "NEUTRAL" }],
   "reason": "<2-3 sentences. If is_common_fact, state the well-known fact. If news, cite publisher + age_label>",
   "key_fact": "<Single most important confirmed or corrected fact that DIRECTLY answers the submitted claim>"
 }`
@@ -330,6 +392,19 @@ function parseGeminiResponse(text: string): GeminiVerdict | null {
       ? Math.min(10, Math.max(0, Math.round(rawSens)))
       : undefined
 
+    const validStances: EvidenceStance[] = ['SUPPORTING', 'CONTRADICTING', 'NEUTRAL']
+    const article_stances: ArticleStanceItem[] = Array.isArray(parsed.article_stances)
+      ? (parsed.article_stances as unknown[])
+          .filter((item): item is { index: number; stance: string } =>
+            Boolean(item && typeof item === 'object' && typeof (item as Record<string, unknown>).index === 'number' && typeof (item as Record<string, unknown>).stance === 'string')
+          )
+          .map(item => ({
+            index:  item.index,
+            stance: item.stance.toUpperCase() as EvidenceStance,
+          }))
+          .filter(item => validStances.includes(item.stance))
+      : []
+
     return {
       verdict,
       confidence:     Math.min(100, Math.max(0, Number(parsed.confidence) || 50)),
@@ -341,6 +416,7 @@ function parseGeminiResponse(text: string): GeminiVerdict | null {
       source:         'gemini',
       sensationalism_score,
       sentiment_label,
+      article_stances,
     }
   } catch {
     return null
@@ -349,15 +425,16 @@ function parseGeminiResponse(text: string): GeminiVerdict | null {
 
 // ── Main export ───────────────────────────────────────────────────────────────
 export async function geminiReason(
-  claim:     string,
-  claims:    FactCheckClaim[],
-  news:      NewsArticle[],
-  virality:  ViralityResult,
-  sentiment: SentimentScore[],
-  signal?:   AbortSignal
+  claim:       string,
+  claims:      FactCheckClaim[],
+  news:        NewsArticle[],
+  virality:    ViralityResult,
+  sentiment:   SentimentScore[],
+  signal?:     AbortSignal,
+  evidenceLog?: EvidenceItem[]
 ): Promise<GeminiVerdict | null> {
 
-  const prompt     = buildPrompt(claim, claims, news, virality, sentiment)
+  const prompt     = buildPrompt(claim, claims, news, virality, sentiment, evidenceLog)
   const controller = new AbortController()
   const timeout    = setTimeout(() => controller.abort(), 12_000)
   signal?.addEventListener('abort', () => controller.abort(), { once: true })

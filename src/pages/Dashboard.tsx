@@ -9,7 +9,7 @@ import {
 } from '../services/api'
 import { runFactEngine, performRealityCheck, computeCredibilityScore } from '../services/factEngine'
 import { computeViralityScore } from '../services/viralityEngine'
-import { geminiReason, countEvidence, applyFinalVerdictRules, geminiToSentimentScores } from '../services/geminiEngine'
+import { geminiReason, countEvidence, applyFinalVerdictRules, geminiToSentimentScores, applyGeminiArticleStances } from '../services/geminiEngine'
 import type { VerificationEntry } from '../context/VerifyContext'
 import type { FactCheckClaim } from '../services/api'
 import SharedLayout from '../components/SharedLayout'
@@ -478,7 +478,7 @@ export default function Dashboard() {
       const virality = computeViralityScore(text, newsRes.length, claims.length, negativity)
 
       // ── Step 4: Gemini final reasoning (async, best-effort) ───────
-      const geminiResult = await geminiReason(text, claims, newsRes, virality, sentRes, ctrl.signal).catch(() => null)
+      const geminiResult = await geminiReason(text, claims, newsRes, virality, sentRes, ctrl.signal, structured.evidence_log).catch(() => null)
       if (!ctrl.signal.aborted) {
         setCompletedSteps(p => [...p, 'Gemini'])
       } else {
@@ -496,7 +496,7 @@ export default function Dashboard() {
       const finalReasoning   = finalResult?.explanation ?? structured.reasoning
       const finalKeyFact     = finalResult?.key_fact    ?? structured.key_fact
       const finalEvidenceLog = structured.evidence_log.length > 0
-        ? structured.evidence_log
+        ? applyGeminiArticleStances(structured.evidence_log, geminiResult?.article_stances, finalVerdict)
         : (geminiResult?.grounding_sources ?? []).map(gs => ({
             source:  'Google Search Grounding',
             title:   gs.title || gs.url,

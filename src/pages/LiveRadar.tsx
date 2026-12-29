@@ -23,7 +23,7 @@ import {
 } from '../services/newsCache'
 import { runFactEngine, computeCredibilityScore } from '../services/factEngine'
 import { computeViralityScore } from '../services/viralityEngine'
-import { geminiReason, countEvidence, applyFinalVerdictRules, geminiToSentimentScores } from '../services/geminiEngine'
+import { geminiReason, countEvidence, applyFinalVerdictRules, geminiToSentimentScores, applyGeminiArticleStances } from '../services/geminiEngine'
 import type { NewsArticle, FactCheckClaim } from '../services/api'
 import type { VerificationEntry } from '../context/VerifyContext'
 import SharedLayout from '../components/SharedLayout'
@@ -343,7 +343,7 @@ export default function LiveRadar() {
       const structured = runFactEngine(text, claims, newsRes, sentRes, getLastNewsTimeRange())
       const negativity = (sentRes as { label: string; score: number }[])?.find?.(s => s.label === 'NEGATIVE')?.score ?? 0
       const virality   = computeViralityScore(text, newsRes.length, claims.length, negativity)
-      const geminiResult   = await geminiReason(text, claims, newsRes, virality, sentRes).catch(() => null)
+      const geminiResult   = await geminiReason(text, claims, newsRes, virality, sentRes, undefined, structured.evidence_log).catch(() => null)
       const evidenceCounts = countEvidence(claims, newsRes)
       const finalResult    = applyFinalVerdictRules(geminiResult, evidenceCounts)
 
@@ -354,7 +354,7 @@ export default function LiveRadar() {
       const finalReasoning   = finalResult?.explanation ?? structured.reasoning
       const finalKeyFact     = finalResult?.key_fact    ?? structured.key_fact
       const finalEvidenceLog = structured.evidence_log.length > 0
-        ? structured.evidence_log
+        ? applyGeminiArticleStances(structured.evidence_log, geminiResult?.article_stances, finalVerdict)
         : (geminiResult?.grounding_sources ?? []).map(gs => ({
             source:  'Google Search Grounding',
             title:   gs.title || gs.url,
