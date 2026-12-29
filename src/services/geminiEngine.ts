@@ -22,6 +22,8 @@ export type GeminiSentimentLabel = 'Neutral' | 'Alarmist' | 'Misleading' | 'Posi
 
 export interface ArticleStanceItem {
   index:  number
+  title?: string
+  url?:   string
   stance: EvidenceStance
 }
 
@@ -40,7 +42,15 @@ export interface GeminiVerdict {
   grounding_sources?: Array<{ title: string; url: string }>
 }
 
-/** Override heuristic evidence stances with Gemini's semantic stance classification by index */
+function normKey(str?: string): string {
+  return (str ?? '').toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 80)
+}
+
+function normUrl(url?: string): string {
+  return (url ?? '').toLowerCase().split('?')[0].replace(/\/+$/, '').trim()
+}
+
+/** Override heuristic evidence stances with Gemini's semantic stance classification (URL/title first, then index) */
 export function applyGeminiArticleStances(
   evidenceLog:    EvidenceItem[],
   articleStances?: ArticleStanceItem[],
@@ -48,24 +58,43 @@ export function applyGeminiArticleStances(
 ): EvidenceItem[] {
   if (!evidenceLog.length || !articleStances?.length) return evidenceLog
 
+  const stanceByUrl   = new Map<string, EvidenceStance>()
+  const stanceByTitle = new Map<string, EvidenceStance>()
   const stanceByIndex = new Map<number, EvidenceStance>()
+
   for (const item of articleStances) {
-    if (
-      Number.isInteger(item.index) &&
-      item.index >= 0 &&
-      item.index < evidenceLog.length &&
-      (item.stance === 'SUPPORTING' || item.stance === 'CONTRADICTING' || item.stance === 'NEUTRAL')
-    ) {
+    if (item.stance !== 'SUPPORTING' && item.stance !== 'CONTRADICTING' && item.stance !== 'NEUTRAL') continue
+    const uk = normUrl(item.url)
+    const tk = normKey(item.title)
+    if (uk) stanceByUrl.set(uk, item.stance)
+    if (tk) stanceByTitle.set(tk, item.stance)
+    if (Number.isInteger(item.index) && item.index >= 0 && item.index < evidenceLog.length) {
       stanceByIndex.set(item.index, item.stance)
     }
   }
 
-  if (stanceByIndex.size === 0) return evidenceLog
+  if (stanceByUrl.size === 0 && stanceByTitle.size === 0 && stanceByIndex.size === 0) return evidenceLog
+
+  const debugRows: Array<{ index: number; source: string; title: string; heuristicStance: EvidenceStance; geminiStance: EvidenceStance | 'none' }> = []
 
   const updated = evidenceLog.map((item, idx) => {
-    const geminiStance = stanceByIndex.get(idx)
+    const geminiStance =
+      (item.url ? stanceByUrl.get(normUrl(item.url)) : undefined) ??
+      stanceByTitle.get(normKey(item.title)) ??
+      stanceByIndex.get(idx)
+
+    debugRows.push({
+      index:           idx,
+      source:          item.source,
+      title:           item.title.slice(0, 70),
+      heuristicStance: item.stance,
+      geminiStance:    geminiStance ?? 'none',
+    })
+
     return geminiStance ? { ...item, stance: geminiStance } : item
   })
+
+  console.info('[Stances]', debugRows)
 
   const priorityOrder = (s: EvidenceStance): number => {
     if (verdict === 'REFUTED')   return s === 'CONTRADICTING' ? 0 : s === 'NEUTRAL' ? 1 : 2
@@ -242,10 +271,11 @@ function buildStructuredInput(
         source:  e.source,
         title:   e.title.slice(0, 140),
         snippet: (e.insight ?? e.summary ?? '').slice(0, 180),
+        url:     e.url,
       }))
     : [
-        ...factChecks.map(f => ({ source: f.publisher, title: f.claim, snippet: `Rated: ${f.rating}` })),
-        ...recentNews.map(n => ({ source: n.source, title: n.title, snippet: n.description })),
+        ...factChecks.map(f => ({ source: f.publisher, title: f.claim, snippet: `Rated: ${f.rating}`, url: undefined as string | undefined })),
+        ...recentNews.map(n => ({ source: n.source, title: n.title, snippet: n.description, url: undefined as string | undefined })),
       ].slice(0, 6).map((e, index) => ({ index, ...e }))
 
   const intent      = classifyClaimIntent(claim)
@@ -316,10 +346,10 @@ From news_data, factcheck_data, and evidence_items (numbered 0, 1, 2, ...):
   - ONLY count DIRECT contradictions or confirmations (article/rating explicitly disproves or confirms the exact claim)
   - Ignore: unrelated news, opinion pieces, tangential mentions of the same person
   - A "false" or "fake" rating from a fact-checker = strong contradiction
-  - For EACH item in evidence_items, classify its stance in "article_stances":
-    - "CONTRADICTING": its title/snippet refutes, debunks, denies, or states the opposite of the claim
-    - "SUPPORTING": its title/snippet confirms the claim
-    - "NEUTRAL": it is unrelated, merely mentions the topic, or gives no clear stance on the claim
+  - For EACH item in evidence_items, classify its stance in "article_stances" (include "index", "title", and "url" if present):
+    - "CONTRADICTING": ONLY if its OWN headline or snippet explicitly refutes, debunks, denies, says "False", reports the attempt was blocked/failed, or states the factual opposite of the claim.
+    - "SUPPORTING": ONLY if its OWN headline or snippet explicitly confirms the claim.
+    - "NEUTRAL": An article that merely covers the same event, quotes a statement of intent (e.g., "will return"), or gives background context MUST be marked "NEUTRAL" — even if the overall verdict is "REFUTED".
 
 STEP 5 — VERDICT, CONFIDENCE & KEY FACT RULES (follow strictly):
 🚨 CRITICAL:
@@ -351,7 +381,7 @@ Respond with ONLY valid JSON (no markdown, no text outside):
   "confidence": <integer 0-100 representing certainty in the verdict>,
   "sensationalism_score": <integer 0-10 where 0 is neutral/factual tone and 10 is extreme sensationalism/clickbait>,
   "sentiment_label": "Neutral" | "Alarmist" | "Misleading" | "Positive" | "Negative",
-  "article_stances": [{ "index": 0, "stance": "SUPPORTING" | "CONTRADICTING" | "NEUTRAL" }],
+  "article_stances": [{ "index": 0, "title": "<exact item title>", "url": "<item url if present>", "stance": "SUPPORTING" | "CONTRADICTING" | "NEUTRAL" }],
   "reason": "<2-3 sentences. If is_common_fact, state the well-known fact. If news, cite publisher + age_label>",
   "key_fact": "<Single most important confirmed or corrected fact that DIRECTLY answers the submitted claim>"
 }`
@@ -395,12 +425,14 @@ function parseGeminiResponse(text: string): GeminiVerdict | null {
     const validStances: EvidenceStance[] = ['SUPPORTING', 'CONTRADICTING', 'NEUTRAL']
     const article_stances: ArticleStanceItem[] = Array.isArray(parsed.article_stances)
       ? (parsed.article_stances as unknown[])
-          .filter((item): item is { index: number; stance: string } =>
+          .filter((item): item is Record<string, unknown> =>
             Boolean(item && typeof item === 'object' && typeof (item as Record<string, unknown>).index === 'number' && typeof (item as Record<string, unknown>).stance === 'string')
           )
           .map(item => ({
-            index:  item.index,
-            stance: item.stance.toUpperCase() as EvidenceStance,
+            index:  item.index as number,
+            title:  typeof item.title === 'string' ? item.title : undefined,
+            url:    typeof item.url === 'string' ? item.url : undefined,
+            stance: String(item.stance).toUpperCase() as EvidenceStance,
           }))
           .filter(item => validStances.includes(item.stance))
       : []
